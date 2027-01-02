@@ -386,8 +386,6 @@ export interface StoreInternals {
 	operation(id: string): Operation | undefined;
 	/** The writes shown here that are not confirmed. */
 	outstanding(): Operation[];
-	/** Whether this read can show a created record that the server has yet to place. */
-	creating(key: string): boolean;
 	/** Reserve a distinct sequence for each incoming feed frame or peer write before validation. */
 	sequence(): number;
 	/** Note when a request the owner dated `at` started, by this tab's `frameTime()`. */
@@ -5720,15 +5718,6 @@ export function createStore(
 		lose,
 		operation: (id) => operations.find((item) => item.id === id),
 		outstanding: () => operations.filter(({ status }) => status !== 'confirmed'),
-		creating(key) {
-			const entry = entries.get(key);
-			return (
-				!!entry &&
-				editsOf(entry).some(
-					(operation) => operation.write.effect?.kind === 'create' && shows(operation, entry),
-				)
-			);
-		},
 		sequence: () => ++sequence,
 		requestStarted(at, start) {
 			requestStarts.set(at, start);

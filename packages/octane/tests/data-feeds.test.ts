@@ -1539,8 +1539,8 @@ describe('feeds', () => {
 			return { store, titles, answer };
 		}
 
-		it.each([[['abac']], [['aba', 'c']], [['ab', 'ac']], [['aba', 'ca']]])(
-			'changes every copy of it, and keeps the other rows: %j',
+		it.each([[['abac']], [['aba', 'c']]])(
+			'changes every copy of it on a page, and keeps the other rows: %j',
 			async (places) => {
 				const ids = [...places.join('')];
 				const all = (title: string) =>
@@ -1561,6 +1561,13 @@ describe('feeds', () => {
 				expect(titles()).toEqual(all('').filter(Boolean));
 			},
 		);
+
+		it('shows it once after an event if two pages overlap', async () => {
+			const { store, titles } = await open('ab', 'ca');
+			expect(titles()).toEqual(['Amber', 'Birch', 'Clay', 'Amber']);
+			receive(store, [{ put: Todo, value: { id: 'a', title: 'Atoll', done: false } }]);
+			expect(titles()).toEqual(['Birch', 'Clay', 'Atoll']);
+		});
 
 		it('takes every copy of it out at once when I remove it', async () => {
 			const { store, titles, answer } = await open('aba', 'ca');

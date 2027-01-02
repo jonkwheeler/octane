@@ -377,14 +377,7 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain, retir
 		if (at >= 0) current = current.slice(0, at + 1);
 		const first = current[0]!;
 		const last = current[current.length - 1]!;
-		let rows: unknown[] = [];
-		// A created record joins every page of a chain that selects its entity; show it once,
-		// after the rows loaded so far, until the server places it. Without one, the server
-		// placed every row, also those that are the same. A wrapped store can't tell.
-		const creating =
-			chain.linked && shown.some(({ key }) => internals.get(store)?.creating(key) !== false);
-		const seen = new Set<unknown>();
-		const repeated = new Set<unknown>();
+		const lists: unknown[][] = [];
 		let reloading = false;
 		let ready = false;
 		// A page that is not ready, such as an expired one reloading, leaves only
@@ -392,23 +385,24 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain, retir
 		// page shows a preview: one of an earlier page may not fit the pages after it.
 		for (const part of current) {
 			if (part.status === 'ready' && (part === last || !part.preview)) {
-				const added = chain.rows(part.value);
-				if (creating) {
-					for (const row of added) if (seen.has(row)) repeated.add(row);
-					for (const row of added) seen.add(row);
-				}
-				rows.push(...added);
+				lists.push([...chain.rows(part.value)]);
 				if (store.retired) return hiddenSnapshot();
 				ready = true;
 			} else if (part !== last && part.status !== 'error') reloading = true;
 		}
-		if (repeated.size > 0) {
-			// Keep the last strictly equal row. NaN is distinct from every row.
-			const remaining = new Set(repeated);
-			rows = rows
-				.reverse()
-				.filter((row) => Number.isNaN(row) || !repeated.has(row) || remaining.delete(row))
-				.reverse();
+		// A created record joins every page of a chain that selects its entity; show it once,
+		// after the rows loaded so far, until the server places it. Pages can also overlap. So a
+		// row shows only on the last page that has it, there as often as the server sent it.
+		let rows = lists.flat();
+		if (chain.linked && lists.length > 1 && new Set(rows).size < rows.length) {
+			const later = new Set<unknown>();
+			for (let at = lists.length - 1; at >= 0; at--) {
+				const list = lists[at]!;
+				// NaN is distinct from every row.
+				lists[at] = list.filter((row) => Number.isNaN(row) || !later.has(row));
+				for (const row of list) later.add(row);
+			}
+			rows = lists.flat();
 		}
 		// The same rows are the same array, so a reader of the rows alone sees no change.
 		const before = snapshot?.value;
