@@ -317,6 +317,7 @@ import {
 	startTransition,
 	type TransitionHookSlot,
 	reportTransitionError,
+	throwsActionError,
 	type DeferredSlot,
 	postDeferredSwaps,
 	truncateSliceUnwind,
@@ -6496,9 +6497,8 @@ function useTransitionImpl(
 		// reference when its Action settles. No unmount-time cleanup is needed.
 	}
 	const failed = s.queue === null ? s.value : foldHookQueue(s, null);
-	if (failed !== undefined) {
-		// A dropped render hasn't shown it. Without a @catch, the root reports it.
-		if (findTryHandler(block) !== null) journalRootProperty(s, 'error', s.error);
+	// Without a @catch, the root reports it.
+	if (failed !== undefined && (findTryHandler(block) === null || throwsActionError(s, failed))) {
 		s.error = undefined;
 		if (CATCH_ARM_ENABLED) markContentSpent(block);
 		throw failed.value;

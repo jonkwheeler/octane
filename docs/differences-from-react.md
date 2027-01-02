@@ -1307,6 +1307,11 @@ Action itself doesn't replace its error, where React drops that one too. While a
 Action of the hook runs, Octane can't tell such a start from a new one, except in
 event handlers.
 
+The `@catch` for an error of `useTransition` or `useActionState` can wait for data.
+If it asks for new data in every render, without a cache, the error goes to the
+console after nine answers, and the page stays. React asks without end if the
+answers come from a network.
+
 ## Attributes: native names, React's value rules
 
 Attribute **values** follow React (matched 2026-07-08):

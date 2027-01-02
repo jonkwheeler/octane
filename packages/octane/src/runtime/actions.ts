@@ -9,7 +9,7 @@ import { hydrating } from '../hydration-flag.js';
 import { EVENT_DISCRETE } from '../event-names.js';
 import { __profileSchedule } from '../profiling.js';
 import { formatClientError } from '../error-codes.client.generated.js';
-import type { QueuedCell, HookSlot, Block, TransitionActionBatch } from './types.js';
+import type { ActionError, QueuedCell, HookSlot, Block, TransitionActionBatch } from './types.js';
 import {
 	resolveSlot,
 	noop,
@@ -26,7 +26,6 @@ import {
 	isTransitionUpdateContext,
 	scheduleRender,
 	scheduleHookPublication,
-	journalRootProperty,
 } from './engine.js';
 import {
 	foldHookQueue,
@@ -40,6 +39,7 @@ import {
 	onTransitionBatchFinished,
 	rootTransitionBatch,
 	startTransition,
+	throwsActionError,
 } from './transitions.js';
 import { CURSOR } from './hydration.js';
 import { reassertControlledIn } from './portals.js';
@@ -394,9 +394,9 @@ function handleFormSubmit(
 
 interface ActionStateSlot<S> extends QueuedCell {
 	/** With an `error`, the component throws it when it renders. */
-	value: { result: S; error?: { value: unknown } };
+	value: { result: S; error?: ActionError };
 	/** The first error. Null once the component has thrown it. */
-	error: { value: unknown } | null | undefined;
+	error: ActionError | null | undefined;
 	isPending: boolean;
 	pendingCount: number;
 	chain: Promise<S>;
@@ -547,9 +547,7 @@ export function useActionState<S>(
 	// A cue that skipped the last result still presents the pending state.
 	// The envelope distinguishes equal results and keeps functions as values.
 	const value = s.queue === null ? s.value : foldHookQueue(s, null);
-	if (value.error !== undefined) {
-		// A dropped render hasn't shown it.
-		journalRootProperty(s, 'error', s.error);
+	if (value.error !== undefined && throwsActionError(s, value.error)) {
 		s.error = null;
 		throw value.error.value;
 	}

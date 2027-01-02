@@ -119,6 +119,8 @@ import {
 	addTransitionHookToBatch,
 	publishTransitionHookBatch,
 	queueTransitionError,
+	takeActionError,
+	countActionErrorTry,
 	fallTransitionHook,
 	markTransitionCue,
 	beginTransitionSlice,
@@ -630,6 +632,8 @@ export let TRANSITION_HOOK_DRIVER: {
 	add: typeof addTransitionHookToBatch;
 	publish: typeof publishTransitionHookBatch;
 	queueError: typeof queueTransitionError;
+	takeError: typeof takeActionError;
+	countTry: typeof countActionErrorTry;
 	cancelFall: typeof cancelTransitionFall;
 	fall: typeof fallTransitionHook;
 	splitsCue: typeof splitsTransitionCue;
@@ -642,6 +646,8 @@ export function installTransitionHookDriver(): void {
 		add: addTransitionHookToBatch,
 		publish: publishTransitionHookBatch,
 		queueError: queueTransitionError,
+		takeError: takeActionError,
+		countTry: countActionErrorTry,
 		cancelFall: cancelTransitionFall,
 		fall: fallTransitionHook,
 		splitsCue: splitsTransitionCue,

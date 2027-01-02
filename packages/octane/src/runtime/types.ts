@@ -495,6 +495,14 @@ export interface QueuedCell {
 	at: number;
 }
 
+/** The error of a failed Action. Its component throws it for the nearest `@catch`. */
+export interface ActionError {
+	value: unknown;
+	/** What that `@catch` waits for, and how often it has asked (countActionErrorTry). */
+	waits?: PromiseLike<unknown>;
+	tries?: number;
+}
+
 export interface TransitionActionBatch {
 	/** Only standalone store writes share the drain's unread companions. */
 	storeWrite: 'implicit' | 'explicit' | undefined;

@@ -84,6 +84,7 @@ import {
 	UNATTACHED_REFS,
 	CONTEXT_CATCH,
 	installContextCatch,
+	TRANSITION_HOOK_DRIVER,
 } from './drivers.js';
 import {
 	ACTIVITY_SLOTS_USED,
@@ -1111,9 +1112,13 @@ function mountPassthroughCatch(
 		hydration !== null,
 	);
 	blockRare(block).leaveHandler = state.fail;
+	const failed = TRANSITION_HOOK_DRIVER && TRANSITION_HOOK_DRIVER.takeError();
 	try {
 		if (hydration !== null) hydration.suspend(() => renderBlock(block));
 		else renderBlock(block);
+	} catch (nextError) {
+		if (TRANSITION_HOOK_DRIVER) TRANSITION_HOOK_DRIVER.countTry(failed, nextError);
+		throw nextError;
 	} finally {
 		if (reportInline && ROOT_ERROR_HANDLERS) registeredEnqueueInlineCaughtError(state);
 	}
@@ -4252,6 +4257,7 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 	state.block = caught;
 	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
 	const nested = CURRENT_BLOCK !== null;
+	const failed = TRANSITION_HOOK_DRIVER && TRANSITION_HOOK_DRIVER.takeError();
 	let control = false;
 	try {
 		// A client-fresh catch build during hydration must not read the adoption
@@ -4267,10 +4273,12 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 			sliceUnwindLength() > unwindMark
 		)
 			wrapSliceBoundary(unwindMark, null, null, null, (nextError) => {
+				if (TRANSITION_HOOK_DRIVER) TRANSITION_HOOK_DRIVER.countTry(failed, nextError);
 				FALLBACK_FAILED = !nested && !isSuspenseException(nextError);
 				throw nextError;
 			});
 	} catch (nextError) {
+		if (TRANSITION_HOOK_DRIVER) TRANSITION_HOOK_DRIVER.countTry(failed, nextError);
 		if (forwardFallbackSuspension(caught, nextError)) return;
 		// Hydration control flow passes through every application boundary.
 		if (isAdoptionControl(nextError)) {

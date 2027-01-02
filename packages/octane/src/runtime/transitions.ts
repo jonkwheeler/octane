@@ -4,7 +4,7 @@
 // memo harvest, startTransition and useDeferredValue.
 
 // Evaluates after the module it names; runtime.ts explains the chain.
-import { isSuspenseException } from './use.js';
+import { type TrackedThenable, isSuspenseException } from './use.js';
 import { saveInterruptedRows, clearInterruptedRows } from './component-slots.js';
 import { isStoreOwner } from '../store.js';
 import { ROOT_SUSPENSE } from '../rollback-flag.js';
@@ -17,6 +17,7 @@ import { type PendingHost, registerPendingHost } from '../signals/transition-sta
 import { signalPendingEntry, STORE_HYDRATION_USED as STORE_USED } from '../signals/signal-flags.js';
 import { installRendererSignalActions } from '#octane/signal-actions/renderer';
 import type {
+	ActionError,
 	HookSlot,
 	Scope,
 	Block,
@@ -98,6 +99,7 @@ import {
 	runTransition,
 	spawnDeferredSwap,
 	runDeferredSwaps,
+	journalRootProperty,
 } from './engine.js';
 import { PASSIVE, blockIsAncestorOf } from './effects.js';
 import {
@@ -2704,9 +2706,9 @@ export const startStoreTransition = /* @__PURE__ */ signalPendingEntry((update: 
 
 export interface TransitionHookSlot extends QueuedCell {
 	/** The error that the component throws (queueTransitionError). */
-	value: { value: unknown } | undefined;
+	value: ActionError | undefined;
 	/** An error that hasn't shown yet. */
-	error: { value: unknown } | undefined;
+	error: ActionError | undefined;
 	/** How often it has started. Only the newest Action's error shows. */
 	starts: number;
 	/** Its callback is running. */
@@ -2755,7 +2757,7 @@ export function reportTransitionError(error: unknown, hook?: TransitionHookSlot)
 export function queueTransitionError(
 	batch: TransitionActionBatch,
 	hook: TransitionHookSlot,
-	error: { value: unknown } | undefined,
+	error: ActionError | undefined,
 ): void {
 	if (hook.error !== undefined) console.error(hook.error.value);
 	hook.error = error;
@@ -2766,6 +2768,49 @@ export function queueTransitionError(
 		if (hook.error !== undefined) console.error(hook.error.value);
 		hook.error = undefined;
 	});
+}
+
+/** The Action error that was thrown last, until a `@catch` mounts for it. */
+let THROWN_ACTION_ERROR: ActionError | null = null;
+
+/**
+ * Whether the component throws `error`. A dropped render hasn't shown it, so the next one throws it
+ * again. Without a cache, a waiting `@catch` then asks for new data again, without end. After nine
+ * answers the error goes to the console instead, and the component renders as before.
+ */
+export function throwsActionError(
+	hook: { error: ActionError | null | undefined },
+	error: ActionError,
+): boolean {
+	if ((error.tries ?? 0) < 9 || (error.waits as TrackedThenable<unknown>).status === 'pending') {
+		journalRootProperty(hook, 'error', hook.error);
+		THROWN_ACTION_ERROR = error;
+		return true;
+	}
+	// Later renders find it here too. A newer one can be waiting then.
+	if (hook.error === error) {
+		console.error(error.value);
+		hook.error = undefined;
+	}
+	return false;
+}
+
+export function takeActionError(): ActionError | null {
+	const error = THROWN_ACTION_ERROR;
+	THROWN_ACTION_ERROR = null;
+	return error;
+}
+
+/** The fresh `@catch` of `error` threw `reason`. If it waits, a render before the answer isn't a new try. */
+export function countActionErrorTry(error: ActionError | null, reason: unknown): void {
+	if (error === null) return;
+	// The next boundary takes what it threw.
+	if (!isSuspenseException(reason)) THROWN_ACTION_ERROR = error;
+	else if (error.waits !== reason.thenable) {
+		if ((error.waits as TrackedThenable<unknown> | undefined)?.status !== 'pending')
+			error.tries = (error.tries ?? 0) + 1;
+		error.waits = reason.thenable;
+	}
 }
 
 // ---------------------------------------------------------------------------
