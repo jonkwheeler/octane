@@ -814,7 +814,7 @@ For a walkthrough of the migration, follow the [Strong mode guide](https://octan
 
 ## Own reactive state with Signals
 
-A signal gives you a handle you can pass around. When you call `.get()` during render, Octane remembers which part of the UI read the value and updates that part when the value changes. This works well when you want fine-grained updates, when components need to share state without a provider, or when you load an async value by key. For state that belongs to one component, `useState` is usually simpler. For a server record that people edit from several screens, see [Octane Data](#share-server-data-with-octane-data). The [Signals guide](https://octanejs.dev/docs/signals) has the full reference.
+A signal gives you a handle to a value. When you call `.get()` during render, Octane remembers which part of the UI read the value and updates that part when the value changes. This works well when you want fine-grained updates, when components need to share state without a provider, or when you load an async value by key. For state that belongs to one component, `useState` is usually simpler. For a server record that people edit from several screens, see [Octane Data](#share-server-data-with-octane-data). The [Signals guide](https://octanejs.dev/docs/signals) has the full reference.
 
 ### Import a Signals entry in every module that reads one
 
@@ -843,6 +843,8 @@ export function Counter() @{
 ```
 
 Where you declare a `signal$` determines who shares it. Inside a component, each instance gets its own signal. At module level, the state is shared across one browser document or one server request. Use `derived$` for a calculation that reads other signals. If your code needs to decide how long a group of signals lives, use `createScope` and dispose of the scope when you're finished with it.
+
+That also goes for a component that gets the `signal$` as a prop: it reads a value of its own, which doesn't follow yours, and there's no error to tell you. To share a value with another component, pass it a handle from `useSignal$`, a module-level signal, or a signal from a scope. The Signals guide has [an example](https://octanejs.dev/docs/signals#pass-a-signal).
 
 Write a signal the way you'd update state: from an event handler or an Action, not while rendering, and not from an effect that copies one value into another. A value that follows other signals belongs in `derived$`. A Strong module reports a `.set()` during render or in effect setup with the same errors as a state setter call there.
 

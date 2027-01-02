@@ -286,6 +286,7 @@ export const docsMeta: DocMeta[] = [
 				searchTerms: ['signal$', 'derived$', 'useSignal$'],
 			},
 			{ id: 'local-state', title: 'Keep state in a component', level: 3 },
+			{ id: 'pass-a-signal', title: 'Pass a signal to another component', level: 3 },
 			{ id: 'hooks-and-memos', title: 'Use signals with existing hooks', level: 3 },
 			{ id: 'async-resources', title: 'Load data with query$', searchTerms: ['query$', 'skip'] },
 			{ id: 'streams', title: 'Consume streams', level: 3 },

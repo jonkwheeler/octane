@@ -30,9 +30,10 @@ particular export, jump to the [application API reference](#reference).
 **Each module that reads a signal during rendering needs its own runtime
 import** from `octane/signals`, `octane/signals/client`, or
 `octane/signals/server`. This includes a component that gets the handle
-through props or calls a helper that reads it. The compiler needs that
-runtime import even if the handle's name ends in `$` or you've imported its
-type. If your module uses none of the named exports, add `import 'octane/signals';`.
+[through props](#pass-a-signal) or calls a helper that reads it. The compiler
+needs that runtime import even if the handle's name ends in `$` or you've
+imported its type. If your module uses none of the named exports, add
+`import 'octane/signals';`.
 
 <h2 id="declarations">Write state and derive a value</h2>
 
@@ -77,8 +78,8 @@ You can also pass a lazy initializer such as `useSignal$(() => 0)`. Octane
 calls the function once, when it initializes that hook slot.
 
 The `$` suffix tells you which names carry a handle. Keep it on the variable
-and on any prop you pass the handle through. Once you've read the value, give
-it an ordinary name, as in `const count = count$.get()`.
+and on any prop you [pass the handle through](#pass-a-signal). Once you've read
+the value, give it an ordinary name, as in `const count = count$.get()`.
 
 Rendering reads signals but never writes them. Call `.set()` from an event
 handler, an Action, a subscription callback, or code that runs after an
@@ -88,6 +89,38 @@ the compiler treats a signal write as a state update. It reports `.set()`
 during render, synchronously in effect setup or a callback ref, and inside an
 updater, the same places it reports a state setter. It finds the writes by the
 `$` suffix, so keep the suffix on every handle.
+
+<h3 id="pass-a-signal">Pass a signal to another component</h3>
+
+You can pass a handle from `useSignal$` to any component as a prop. Here the
+button changes the quantity, and the other component shows the new one.
+
+```tsrx
+import { useSignal$ } from 'octane/signals/client';
+import type { SignalHandle } from 'octane/signals';
+
+function Quantity({ quantity$ }: { quantity$: SignalHandle<number> }) @{
+	<output>{String(quantity$.get())}</output>
+}
+
+export function Cart() @{
+	const quantity$ = useSignal$(1);
+	<section>
+		<Quantity quantity$={quantity$} />
+		<button onClick={() => quantity$.set((quantity) => quantity + 1)}>Add one</button>
+	</section>
+}
+```
+
+A `signal$` or `derived$` that you declare inside a component works
+differently. **Each component you pass the handle to gets a value of its
+own.** If `Cart` declared `const quantity$ = signal$(1)` instead, the button
+would change the quantity in `Cart`, and `Quantity` would go on showing 1. You
+wouldn't get an error. A `query$` passed on this way loads its data once more.
+
+To share a value between components, use `useSignal$`, declare the signal at
+module level, or [create a scope](#shared-state) for it. You can pass on a
+`derived$` too, as long as the signals it reads are shared.
 
 <h3 id="hooks-and-memos">Use signals with existing hooks</h3>
 
