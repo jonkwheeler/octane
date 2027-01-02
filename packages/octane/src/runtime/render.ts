@@ -1162,8 +1162,10 @@ export function renderBlockInner(block: Block, replay: boolean): true | undefine
 		CURRENT_EFFECT_REACHED = prevEffectReached;
 		CURRENT_SCOPE = prevScope;
 		CURRENT_BLOCK = prevBlock;
-		RESUME_REPLAY = enclosingReplay;
-		UNCHANGED_TRY = enclosingTry;
+		if (repeats) {
+			RESUME_REPLAY = enclosingReplay;
+			UNCHANGED_TRY = enclosingTry;
+		}
 		try {
 			if (NATIVE_READ_DRIVER)
 				NATIVE_READ_DRIVER.endRender(

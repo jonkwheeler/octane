@@ -6045,7 +6045,7 @@ function useSyncExternalStoreImpl<T>(
 			journalRootProperty(inst, 'getSnapshot', inst.getSnapshot);
 			inst.getSnapshot = getSnapshot;
 		}
-		if (!Object.is(value, inst.rendered)) storeChanged(CURRENT_BLOCK!);
+		if (ROOT_SUSPENSE && !Object.is(value, inst.rendered)) storeChanged(CURRENT_BLOCK!);
 		inst.rendered = value;
 		if (!Object.is(value, inst.value) || subscribe !== inst.subscribe) {
 			enqueueStoreSync(inst, value, subscribe);
