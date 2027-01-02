@@ -6,6 +6,7 @@
 import { HYDRATE_STREAM_ERROR_ATTR, reserveHydrationIds } from './hydrate-boundary.js';
 import { EPOCH_CELL } from '../context-epoch.js';
 import { changePendingInitialHydrations, hydrationStarted, hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { setHostTimeout, clearHostTimeout, hostNow } from '../host-task.js';
 import {
 	STREAM_BOUNDARY_ATTR,
@@ -1060,9 +1061,10 @@ function clearPassthroughTry(state: TrySlot): void {
 function placePassthroughArm(state: TrySlot | ErrorSlot, block: Block, fresh = false): void {
 	const { parentBlock, domParent } = state;
 	if (!(fresh ? ROOT_RENDER_TRANSACTION !== null : usesFrontier(parentBlock, domParent))) return;
-	let range: Block | null = parentBlock;
-	while (range !== null && range.endMarker?.parentNode !== domParent) range = range.parentBlock;
-	const frag = queueFrontier(block, domParent, range && range.endMarker);
+	const range = HYDRATION_PASSTHROUGH!.rangeIn(parentBlock, domParent);
+	// A boundary with a sibling has a pair of its own there.
+	const end = state.end.parentNode === domParent ? state.end : range && range.endMarker;
+	const frag = queueFrontier(block, domParent, end);
 	block.parentNode = frag;
 	block.startMarker = frag.appendChild(document.createComment('passthrough'));
 	block.endMarker = frag.appendChild(document.createComment('/passthrough'));
@@ -1181,7 +1183,7 @@ function renderPassthroughTry(state: TrySlot): void {
 		block.extra = state.env;
 	}
 	const hydration = hydrating ? CURSOR : null;
-	const beforeOwner = hydration?.passthroughRanges === true;
+	const beforeOwner = hydration !== null && hydration.passthroughOwner === null;
 	try {
 		if (hydration !== null)
 			ensureHydrationSuspense().renderTryBody(hydration, block, state.catchBody !== null);
@@ -1189,10 +1191,16 @@ function renderPassthroughTry(state: TrySlot): void {
 		state.hasResolved = true;
 	} catch (error) {
 		if (isSuspenseException(error)) {
-			if (state.propagateSuspense || (beforeOwner && !hydration!.passthroughRanges)) throw error;
+			if (state.propagateSuspense || (beforeOwner && hydration!.passthroughOwner !== null))
+				throw error;
 			mountPassthroughPending(state, error.thenable);
 		} else {
-			mountPassthroughCatch(state, error, true, beforeOwner && !hydration!.passthroughRanges);
+			mountPassthroughCatch(
+				state,
+				error,
+				true,
+				beforeOwner && hydration!.passthroughOwner !== null,
+			);
 		}
 	}
 }
@@ -1299,6 +1307,7 @@ export function errorBlock(
 		};
 		parentScope.slots[slotKey] = newState;
 		registerSlot(parentScope, newState);
+		if (passthrough) HYDRATION_PASSTHROUGH!.bound(newState, parentScope, domParent, hydration!);
 		if (domParent.nodeType === 11) noteFrontierMember(domParent, newState);
 		state = newState;
 	} else {
@@ -1787,6 +1796,7 @@ function tryBlockCore(
 		};
 		parentScope.slots[slotKey] = newState;
 		registerSlot(parentScope, newState);
+		if (passthrough) HYDRATION_PASSTHROUGH!.bound(newState, parentScope, domParent, hydration!);
 		if (domParent.nodeType === 11) noteFrontierMember(domParent, newState);
 		state = newState;
 	} else {

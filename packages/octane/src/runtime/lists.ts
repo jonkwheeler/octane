@@ -6,6 +6,7 @@
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './activity.js';
 import { hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { EPOCH_CELL } from '../context-epoch.js';
 import { __profileCount, ProfileCounter } from '../profiling.js';
 import { selfDelimits } from '../hydration-protocol.js';
@@ -45,7 +46,7 @@ import {
 	MAP_SLOTS_USED,
 } from '../capability-flags.js';
 import { CONTEXT_DEPENDENCIES, invalidateCompilerMemo, isHostContextRequest } from './context.js';
-import { CURSOR, isRendererHydrationStyle, auditHydrationProbe } from './hydration.js';
+import { CURSOR } from './hydration.js';
 import {
 	RENDER_INVALID,
 	createBlock,
@@ -83,11 +84,7 @@ import {
 	JOURNAL_INPUTS,
 	queueFrontier,
 	placeAtCommit,
-	markerPending,
-	markerPosition,
 	markerParent,
-	discardMarker,
-	atCommit,
 	queueRootUnmount,
 	listNext,
 	DETACHED_ROOT,
@@ -280,7 +277,10 @@ function forBlockImpl<T>(
 	// a sole component row whose template inserts its one root, bits 8+ = a keyed
 	// selection's dependency index. Packed into one numeric literal.
 	const parentBlock = parentScope.block;
-	const hydration = hydrating ? CURSOR : null;
+	const cursor = hydrating ? CURSOR : null;
+	// Above the server's ranges, the list takes none of them (passthroughRanges).
+	const passthrough = cursor?.passthroughRanges === true;
+	const hydration = passthrough ? null : cursor;
 	let state = parentScope.slots[slotKey] as ForSlot | undefined;
 	if (
 		state === undefined &&
@@ -344,7 +344,11 @@ function forBlockImpl<T>(
 			// mid-range insertion (when a static sibling follows this @for in mixed
 			// children, the compiler emits a `<!>` anchor at the @for's source-order
 			// index and threads it here so the markers land BEFORE the sibling).
-			if (ownEnd === true && anchor?.nodeType === 8) {
+			if (passthrough) {
+				end = document.createComment('/for');
+				placeAtCommit(domParent, start, cursor!.node);
+				placeAtCommit(domParent, end, HYDRATION_PASSTHROUGH!.rangeEnd(parentBlock, domParent));
+			} else if (ownEnd === true && anchor?.nodeType === 8) {
 				end = anchor as Comment;
 				end.data = '/for';
 				domParent.insertBefore(start, end);
@@ -382,6 +386,7 @@ function forBlockImpl<T>(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (passthrough) HYDRATION_PASSTHROUGH!.bound(state, parentScope, domParent, cursor!);
 	}
 	// A pending child can replay its adopted slot with the cursor back on the
 	// outer open marker. First-fill adoption always starts inside that range,
@@ -578,7 +583,19 @@ function forBlockImpl<T>(
 	if (state.size === 0) {
 		// First fill (hydration adopt / fresh mount / update-path 0 → N): the
 		// linear pass — the full reconciler has no old list to diff against.
-		mountItemsLinear(parentBlock, state, items, getKey, itemBody as any, (f & 2) !== 0, markerless);
+		mountItemsLinear(
+			parentBlock,
+			state,
+			items,
+			getKey,
+			itemBody as any,
+			(f & 2) !== 0,
+			markerless,
+			false,
+			passthrough,
+		);
+		// As in renderPreparedChildList: an item around this list ends after it.
+		if (passthrough && cursor!.passthroughOwner !== null) cursor!.node = null;
 		// Only first-fill adoption consumes unowned server items. Survivor
 		// reconciliation can leave the cursor inside an already-owned item, which
 		// is no server item left over when a pending child replays hydration.
@@ -1568,7 +1585,7 @@ export function mountItemsLinear<T>(
 			try {
 				block =
 					hydrating && passthroughList
-						? mountPassthroughListItem(
+						? HYDRATION_PASSTHROUGH!.item(
 								parentBlock,
 								parentNode,
 								anchor!,
@@ -1679,103 +1696,11 @@ function discardFill(
 			discardSignalRetryItem(block, error);
 		else unmountBlock(block, !hydrating && !ROOT_RENDER_TRANSACTION?.retainedCreated?.has(block));
 		if (hydrating && start !== null && end !== null)
-			removePassthroughItemRange(parentNode!, start, end, discardOwnedDom);
+			HYDRATION_PASSTHROUGH!.removeItem(parentNode!, start, end, discardOwnedDom);
 	}
 	state.head = null;
 	state.tail = null;
 	state.size = 0;
-}
-
-// A list above a selected hydration owner has no server list frames in the
-// selected container. Give each logical sibling its own client range while
-// leaving the server cursor for the owner inside one of those siblings.
-function mountPassthroughListItem<T>(
-	parentBlock: Block,
-	parentNode: Node,
-	anchor: Node,
-	item: T,
-	index: number,
-	key: unknown,
-	body: (item: T, scope: Scope) => void,
-	forSlot: ForSlot,
-): Block {
-	const hydration = CURSOR!;
-	// The list's own end may still be to place (placeAtCommit): a cursor that
-	// reached where it lands stands at it.
-	const end$ = markerPosition(anchor);
-	const cursor = hydration.node;
-	const before =
-		cursor !== null && cursor.parentNode === parentNode && cursor !== end$ ? cursor : anchor;
-	const start = document.createComment('it');
-	const end = document.createComment('/it');
-	// The item's range lands in the server DOM at commit: its end, provisionally
-	// at the list's end, moves past what the item adopted once it rendered.
-	placeAtCommit(parentNode, start, before);
-	placeAtCommit(parentNode, end, anchor);
-	const block = createBlock(
-		'control-flow',
-		parentBlock,
-		parentNode,
-		start,
-		end,
-		body as ComponentBody,
-		item,
-		forSlot.env,
-	);
-	block.forSlot = forSlot;
-	block.key = key;
-	block.itemIndex = index;
-	preserveRootCreatedDom(block);
-	const fresh = cursor === null || cursor === anchor || cursor === end$;
-	const previousPassthrough = hydration.passthroughRanges;
-	hydration.passthroughRanges = true;
-	if (process.env.NODE_ENV !== 'production') auditHydrationProbe('passthrough', false);
-	try {
-		if (fresh) hydration.suspend(() => renderBlock(block));
-		else renderBlock(block);
-	} catch (error) {
-		if (ROOT_SUSPENSE && isSuspenseException(error)) retainDiscardedWarmMemos(block);
-		const discardOwnedDom =
-			previousPassthrough &&
-			!hydration.passthroughRanges &&
-			!(ROOT_SUSPENSE && isSuspenseException(error)) &&
-			!isHostContextRequest(error) &&
-			!isAdoptionControl(error);
-		unmountBlock(block, false);
-		removePassthroughItemRange(parentNode, start, end, discardOwnedDom);
-		throw error;
-	} finally {
-		hydration.passthroughRanges = previousPassthrough && hydration.passthroughRanges;
-	}
-	const next = hydration.node;
-	const after = next !== null && next.parentNode === parentNode && next !== end$ ? next : anchor;
-	placeAtCommit(parentNode, end, after);
-	// The owner can advance the cursor to this item's provisional end. The
-	// following logical sibling must start after that end, not inside the item.
-	hydration.node = markerPosition(after);
-	return block;
-}
-
-/**
- * Take a passthrough item's range out. A hydrating render places it at commit,
- * so it cancels that, and the server content the item owned (`discard`), from
- * where the range starts to where it ends, leaves at commit.
- */
-function removePassthroughItemRange(parent: Node, start: Node, end: Node, discard: boolean): void {
-	const from = markerPosition(start);
-	const to = markerPending(end) ? markerPosition(end) : getNextSibling(end);
-	discardMarker(start);
-	discardMarker(end);
-	if (discard) atCommit(removeOwnedContent, [parent, from, to]);
-}
-
-/** Remove `parent`'s nodes from `from` up to `to`, but a renderer style. */
-function removeOwnedContent([parent, from, to]: [Node, Node | null, Node | null]): void {
-	for (let node = from; node !== null && node !== to;) {
-		const next = getNextSibling(node);
-		if (node.parentNode === parent && !isRendererHydrationStyle(node)) (node as ChildNode).remove();
-		node = next;
-	}
 }
 
 // The row can retain its output when every binding still matches. Give it

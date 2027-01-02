@@ -828,8 +828,10 @@ export class HydrationCapability {
 	deferred: HydrationMismatch | null = null;
 	/** Whether the client render since `deferred` started a template with a host (claimBefore). */
 	deferredHost = false;
-	/** Skip component-frame adoption until the declared container owner. */
+	/** Skip component-frame adoption outside the declared container owner. */
 	passthroughRanges = false;
+	/** The Block that renders the container owner, once hydration reached it. */
+	passthroughOwner: Block | null = null;
 	/**
 	 * The root is a HYDRATION_RANGE_BOUNDARY passthrough root. Its owner adopts
 	 * the first server range in the container, so the owner's content can sit
@@ -2264,6 +2266,8 @@ function adopt(
 	// public root Block, and return-based wrappers render it in a child Block.
 	// Identify the first top-level cursor by DOM ownership, and claim the root
 	// ONCE, so later lite descendant clones do not compare its roots again.
+	// A template outside a container owner holds none of the server's nodes.
+	if (h.passthroughRanges) h.rootClaimed = true;
 	const claimsRoot =
 		!h.rootClaimed &&
 		(cursor !== null
@@ -2297,6 +2301,13 @@ function adopt(
 		}
 	}
 	if (cursor === null) {
+		// After the container owner, a template of slots alone needs no server nodes.
+		if (
+			isFragment &&
+			h.passthroughRanges &&
+			!startsWithHost(template ?? resolveLazyTemplate(lazy!))
+		)
+			return { __oct_vfrag: true, firstChild: null } as unknown as Node;
 		if (process.env.NODE_ENV !== 'production') {
 			h.fail(loc, () => describeHydrationNode(template ?? resolveLazyTemplate(lazy!)), null);
 		} else {

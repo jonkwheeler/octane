@@ -133,7 +133,11 @@ const PHASE1_OPTIONAL_DECLARATIONS = [
 	{ name: 'supersedeSignalRetryOwners', source: 'runtime/signal-owners.ts' },
 	{ name: 'recordRealWarmMemo', source: 'runtime/engine.ts' },
 	{ name: 'adoptMemoEntry', source: 'runtime/hooks.ts' },
-	{ name: 'removePassthroughItemRange', source: 'runtime/lists.ts' },
+];
+const CONTAINER_OWNER_DECLARATIONS = [
+	{ name: 'boundSlot', source: 'runtime/hydration-passthrough.ts' },
+	{ name: 'mountPassthroughListItem', source: 'runtime/hydration-passthrough.ts' },
+	{ name: 'removePassthroughItemRange', source: 'runtime/hydration-passthrough.ts' },
 ];
 const PHASE2A_OPTIONAL_DECLARATIONS = [
 	{ name: 'vtPrepareScopeBoundary', source: 'runtime/view-transition.ts' },
@@ -496,6 +500,7 @@ const ranges = resolveDeclarationRanges(
 		...OPTIONAL_SHELL_CAPABILITY_DECLARATIONS,
 		...OPTIONAL_HYDRATION_DECLARATIONS,
 		...PHASE1_OPTIONAL_DECLARATIONS,
+		...CONTAINER_OWNER_DECLARATIONS,
 		...PHASE2A_OPTIONAL_DECLARATIONS,
 		...PHASE2B_OPTIONAL_DECLARATIONS,
 		...PHASE3A_OPTIONAL_DECLARATIONS,
@@ -2474,6 +2479,47 @@ export function run(container) {
 				retained.has(name),
 			),
 		).toEqual([]);
+	});
+
+	it('omits the hydration around a declared container owner until a component declares one', async () => {
+		const names = CONTAINER_OWNER_DECLARATIONS.map(({ name }) => name);
+		const app = (owner: boolean) => `import { flushSync, hydrateRoot, useState } from 'octane';
+${owner ? "import { HYDRATION_RANGE_BOUNDARY } from 'octane/internal/client';" : ''}
+function Page() @{
+	const [count, setCount] = useState(0);
+	<button onClick={() => setCount((c) => c + 1)}>{String(count) as string}</button>
+}
+function App(props) @{
+	<>
+		@if (props.shown) { <p>before</p> }
+		@for (const text of props.shown ? ['a', 'b'] : []; key text) { <i>{text as string}</i> }
+		<Page />
+		@try { @if (props.shown) { <p>after</p> } } @pending { <p>loading</p> }
+	</>
+}
+${owner ? "Page[HYDRATION_RANGE_BOUNDARY] = 'owner';\nApp[HYDRATION_RANGE_BOUNDARY] = 'passthrough';" : ''}
+export function run(container) {
+	container.innerHTML = '<!--3--><!--[--><button>0</button><!--]-->';
+	const button = container.querySelector('button');
+	const root = hydrateRoot(container, App, { shown: false });
+	try {
+		flushSync(() => button.click());
+		const texts = [container.textContent];
+		for (const shown of [true, false]) {
+			flushSync(() => root.render(App, { shown }));
+			texts.push(container.textContent);
+		}
+		return { adopted: container.querySelector('button') === button, texts };
+	} finally {
+		root.unmount();
+	}
+}`;
+		const { retained: plain } = await buildApp(app(false));
+		expect(names.filter((name) => plain.has(name))).toEqual([]);
+
+		const { retained, chunk } = await buildApp(app(true));
+		expect(names.filter((name) => retained.has(name))).toEqual(names);
+		expect(await run(chunk)).toEqual({ adopted: true, texts: ['1', 'beforeab1after', '1'] });
 	});
 
 	it('omits ViewTransition scope, callback, relay, and transition-hook machinery until used', async () => {

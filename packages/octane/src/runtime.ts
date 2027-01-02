@@ -36,6 +36,7 @@ export {} from './rollback-flag.js';
 export {} from './capability-flags.js';
 export {} from './hydrate-suspense-driver.js';
 export {} from './hydrate-capability-drivers.js';
+export {} from './hydration-passthrough-driver.js';
 export {} from './render-slice.js';
 export {} from './hook-slot-cache.js';
 export {} from './dom-binding-claims.js';
@@ -90,7 +91,7 @@ export {} from './signals/types.js';
 // via css.ts so client and server compose byte-equal class strings (hydration
 // parity). Re-exported here because it is part of the semi-public surface.
 export {} from './css.js';
-export {} from './runtime/forms.js';
+export {} from './runtime/hydration-passthrough.js';
 
 export type {
 	ComponentBody,
@@ -539,7 +540,8 @@ export {
 	documentSignalOwner,
 	installStreamedSignalOwnerActivator,
 } from './signals/document-owner.js';
-export { EXTERNAL_HYDRATION_PROMISE, HYDRATION_RANGE_BOUNDARY } from './constants.js';
+export { EXTERNAL_HYDRATION_PROMISE } from './constants.js';
+export { HYDRATION_RANGE_BOUNDARY } from './runtime/hydration-passthrough.js';
 export { validateNativeReadWitness } from './signals/native-read-collector.js';
 export { readNativeDomStyle, readNativeDomProps } from './signals/read-protocol.js';
 export { normalizeClass } from './css.js';

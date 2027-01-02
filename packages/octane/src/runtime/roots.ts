@@ -1236,6 +1236,7 @@ function hydrateRootWithOutputHandler(
 				hydration.node = getNextSibling(firstNode);
 			}
 			renderBlock(rootBlock);
+			if (hydration.passthroughOwner !== null) hydration.passthroughRanges = false;
 			if (ROOT_SUSPENSE && hydration.deferred !== null) claimDeferred(hydration);
 			drainHydrationRenderPhaseUpdates(rootBlock, true);
 			// Mount empty server Activities only after every adopted sibling has

@@ -6,6 +6,7 @@
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './diagnostics.js';
 import { hydrating, hydrationStarted } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { bumpContextEpoch, EPOCH_CELL } from '../context-epoch.js';
 import {
 	discardNativeReadCapture,
@@ -166,8 +167,6 @@ import { forEachSubtreeChild } from './activity.js';
 import { queuedStyleScope } from './host-props.js';
 import { type ForSlot, lastBefore, removeRange } from './lists.js';
 import {
-	atCommit,
-	boundPassthroughSlot,
 	BAG_QUEUED,
 	BAG_SIZE,
 	BINDING_BAG_ARITY,
@@ -1035,6 +1034,30 @@ export function componentSlotImpl(
 		}
 	}
 	const parentBlock = parentScope.block;
+	if (
+		hydrating &&
+		CURSOR?.passthroughRanges === true &&
+		(identity as ComponentBody & { [HYDRATION_RANGE_BOUNDARY]?: 'passthrough' | 'owner' })[
+			HYDRATION_RANGE_BOUNDARY
+		] === 'owner'
+	)
+		return HYDRATION_PASSTHROUGH!.owner(CURSOR, parentBlock, componentSlotImpl, [
+			outputHandler,
+			parentScope,
+			slotKey,
+			domParent,
+			body,
+			identity,
+			props,
+			renderProps,
+			anchor,
+			key,
+			singleRoot,
+			inherit,
+			hasKey,
+			invocationSite,
+			childrenBail,
+		]);
 	let freshEnd: Comment | null = null;
 	const freshAnchor = anchor;
 	if (
@@ -1060,19 +1083,7 @@ export function componentSlotImpl(
 			let start: Comment | null = null;
 			let end: Comment | null = null;
 			let inherited = false;
-			const rangeBoundary =
-				hydration !== null
-					? (
-							identity as ComponentBody & {
-								[HYDRATION_RANGE_BOUNDARY]?: 'passthrough' | 'owner';
-							}
-						)[HYDRATION_RANGE_BOUNDARY]
-					: undefined;
-			const hydrationPassthrough = hydration?.passthroughRanges === true;
-			const hydrationTransparent = hydrationPassthrough && rangeBoundary !== 'owner';
-			if (hydrationPassthrough && rangeBoundary === 'owner') {
-				hydration!.passthroughRanges = false;
-			}
+			const hydrationTransparent = hydration?.passthroughRanges === true;
 			// M3 inherit-range: borrow the parent block's range — this site is the
 			// sole root of its body, so the body block's range IS the slot's range.
 			// Resolved BEFORE the hydration probes: the server emitted NO frame pair
@@ -1159,7 +1170,7 @@ export function componentSlotImpl(
 				hydration!.node = getNextSibling(start);
 				// A passthrough root's owner adopts whatever range the server rendered
 				// first in the container, so its own output need not fill that range.
-				adoptedFrame = !hydrationPassthrough;
+				adoptedFrame = hydration!.passthroughOwner !== parentBlock;
 			} else if (
 				singleRoot === true ||
 				(singleRoot === 2 && (identity as any).$$singleRoot === true)
@@ -1195,7 +1206,8 @@ export function componentSlotImpl(
 			};
 			parentScope.slots[slotKey] = state;
 			registerSlot(parentScope, state);
-			if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
+			if (hydrationTransparent)
+				HYDRATION_PASSTHROUGH!.bound(state, parentScope, domParent, hydration!);
 		}
 		const nextKey = key === undefined ? NO_KEY : '' + key;
 		const keyChanged = nextKey !== state.prevKey;

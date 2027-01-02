@@ -27,7 +27,10 @@ import {
 	BoundarySuspendingArrayClient,
 	BoundarySuspendingListClient,
 	BoundarySwitchedPageClient,
+	BoundaryTemplateClient,
+	type PartsProps,
 	type SwitchedPageProps,
+	templateParts,
 } from './_fixtures/range-boundary.tsrx';
 
 const fixture = join(import.meta.dirname, '_fixtures/range-boundary.tsrx');
@@ -701,6 +704,55 @@ describe('hydration range boundary', () => {
 		}
 		root.unmount();
 		expect(container.textContent).toBe('');
+	});
+
+	it.each(Object.keys(templateParts) as (keyof typeof templateParts)[])(
+		'keeps the hydrated page while what stands beside it in a template changes (%s)',
+		async (kind) => {
+			container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+			const counter = container.querySelector<HTMLElement>('#range-boundary-counter')!;
+			const errors: unknown[] = [];
+			const root = hydrateRoot(
+				container,
+				BoundaryTemplateClient,
+				{ kind, messages: false },
+				{
+					onRecoverableError: (error) => errors.push(error),
+					onUncaughtError: (error) => errors.push(error),
+				},
+			);
+			flushSync(() => {});
+			flushSync(() => counter.click());
+			const show = async (props: PartsProps, text: string) => {
+				await act(() => flushSync(() => root.render(BoundaryTemplateClient, { kind, ...props })));
+				expect(container.textContent).toBe(text);
+				expect(errors).toEqual([]);
+			};
+			for (const messages of [true, false, true]) {
+				await show({ messages }, messages ? 'beforecount 1after' : 'count 1');
+				expect(container.querySelector('#range-boundary-counter')).toBe(counter);
+			}
+			if (kind === 'a part around the page') {
+				await show({ messages: true, page: false }, 'beforeclosedafter');
+				await show({ messages: false, page: false }, 'closed');
+				await show({ messages: true }, 'beforecount 0after');
+			}
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it('adds no comments to a page with nothing beside it', () => {
+		container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+		const html = container.innerHTML;
+		const root = hydrateRoot(container, BoundarySwitchedPageClient, {
+			page: 'a',
+			shown: true,
+			shape: 'unkeyed',
+		});
+		flushSync(() => {});
+		expect(container.innerHTML).toBe(html);
+		root.unmount();
 	});
 
 	it.each(

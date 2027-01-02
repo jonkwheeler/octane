@@ -5,6 +5,7 @@
 // Evaluates after the module it names; runtime.ts explains the chain.
 export {} from './child-slots.js';
 import { hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { ROOT_SUSPENSE } from '../rollback-flag.js';
 import { BRANCH_SLOTS_USED, enableBranchSlots } from '../capability-flags.js';
 import { __profileCount, ProfileCounter, __profileArm } from '../profiling.js';
@@ -46,8 +47,6 @@ import {
 } from './render.js';
 import { removeRange } from './lists.js';
 import {
-	atCommit,
-	boundPassthroughSlot,
 	slotNext,
 	slotFrontier,
 	queueFrontier,
@@ -1267,7 +1266,7 @@ export function ifBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
-		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
+		if (passthrough) HYDRATION_PASSTHROUGH!.bound(state, parentScope, domParent, hydration!);
 	}
 	const next: 0 | 1 = cond ? 1 : 0;
 	renderBranchSlot(
@@ -1376,7 +1375,7 @@ export function switchBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
-		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
+		if (passthrough) HYDRATION_PASSTHROUGH!.bound(state, parentScope, domParent, hydration!);
 	}
 	// Pick the first matching case, or fall back to default.
 	let nextIdx = -2;

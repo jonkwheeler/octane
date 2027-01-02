@@ -5,6 +5,7 @@
 
 import { owningBlock, replaceSharedBlockBoundary, removeAfter } from './branches.js';
 import { hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { hasOwnProp } from '../has-own.js';
 import { moveNativeNodeBefore } from '../dom-focused-move.js';
 import { childrenIterator, textareaChildText } from '../shared-value-helpers.js';
@@ -63,13 +64,7 @@ import {
 	retireEventHostTree,
 } from './engine.js';
 import { CONTEXT_DEPENDENCIES } from './context.js';
-import {
-	HYDRATION_PASS,
-	CURSOR,
-	isRendererHydrationStyle,
-	type HydrationCapability,
-	isTextSeparator,
-} from './hydration.js';
+import { HYDRATION_PASS, CURSOR, type HydrationCapability, isTextSeparator } from './hydration.js';
 import {
 	ScopeImpl,
 	createBlock,
@@ -156,7 +151,6 @@ import {
 	queueFrontier,
 	usesFrontier,
 	placeAtCommit,
-	markerParent,
 	markerPending,
 	expectMarker,
 	discardMarker,
@@ -2717,25 +2711,7 @@ export function renderPreparedChildList(
 			// appended at the element's tail. One-way, like the promotion above.
 			state.end = document.createComment('');
 			let anchor: Node | null = null;
-			if (passthroughList) {
-				for (let owner: Block | null = parentBlock; owner !== null; owner = owner.parentBlock) {
-					if (
-						owner.forSlot !== null &&
-						owner.endMarker !== null &&
-						markerParent(owner.endMarker) === domParent
-					) {
-						anchor = owner.endMarker;
-						break;
-					}
-				}
-				if (anchor === null) {
-					let node = domParent.lastChild;
-					while (node !== null && isRendererHydrationStyle(node)) {
-						anchor = node;
-						node = node.previousSibling;
-					}
-				}
-			}
+			if (passthroughList) anchor = HYDRATION_PASSTHROUGH!.rangeEnd(parentBlock, domParent);
 			// The raw children of a host that upgrades to Blocks stay where they are
 			// while its render adopts them: its list's markers, the moves of what it
 			// adopts and its new rows land at commit (placeUpgradedList). A hydrating
@@ -2983,7 +2959,7 @@ export function renderPreparedChildList(
 	}
 	if (HOST_ADOPT_QUEUE && state.forSlot.adopt !== null)
 		sweepAdoptedLeftovers(state, forSlot, adoptByKey);
-	if (hydrating && passthroughList && !hydration!.passthroughRanges) {
+	if (hydrating && passthroughList && hydration!.passthroughOwner !== null) {
 		// Once this list consumed the selected owner, its containing item must
 		// end after the entire list, including its own closing marker.
 		hydration!.node = getNextSibling(state.forSlot.end);

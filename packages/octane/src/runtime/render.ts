@@ -55,6 +55,7 @@ import {
 	handleResumeError,
 } from './suspense.js';
 import { hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import { clearHostTimeout } from '../host-task.js';
 import { INITIAL_ADOPTION_INPUT_CHANGED } from '../hydration-input-control.js';
 import { renderSlice, type RenderSlice } from '../render-slice.js';
@@ -1209,7 +1210,8 @@ export function componentSlotLite<P>(
 		// than spilling out to the parent block's range. `parentBlock` keeps the
 		// context-walk Phase B chain pointing at the real ancestor Block.
 		let endMarker = anchor ?? null;
-		if (hydration !== null) {
+		const passthrough = hydration?.passthroughRanges === true;
+		if (hydration !== null && !passthrough) {
 			// Hydration: the server frames this hookless call's output as it frames
 			// every call (callOpen). Point the cursor at the content so the body's
 			// clone() adopts the server DOM, and use the range's close as the insert
@@ -1250,6 +1252,13 @@ export function componentSlotLite<P>(
 			scope,
 			at: parentScope._slots === null ? 0 : parentScope._slots.length,
 		});
+		if (passthrough)
+			HYDRATION_PASSTHROUGH!.bound(
+				{ start: null, end: null, block: scope.block },
+				parentScope,
+				host,
+				hydration!,
+			);
 	} else if (
 		// A call whose first render suspended mounts on its retry over committed
 		// DOM off-document: in a frontier its commit inserts before the call's end.

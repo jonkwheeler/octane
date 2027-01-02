@@ -556,6 +556,132 @@ export function BoundaryEmptySiblingClient(props: { shown: boolean }) {
 
 BoundaryEmptySiblingClient[HYDRATION_RANGE_BOUNDARY] = 'passthrough';
 
+export interface PartsProps {
+	/** Whether the parts show their message rather than nothing. */
+	messages: boolean;
+	page?: boolean;
+}
+
+function Nothing() @{
+	useLayoutEffect(() => {}, []);
+}
+
+function Message(props: PartsProps & { text: string }) @{
+	@if (props.messages) {
+		<p>{props.text as string}</p>
+	}
+}
+
+function FailingPart(props: PartsProps) @{
+	if (props.messages) throw new Error('part failed');
+}
+
+// Parts before and after the page in one template. The server sends only the page.
+export const templateParts = {
+	'@if': (props: PartsProps) => @{
+		<>
+			@if (props.messages) {
+				<p>before</p>
+			} @else {
+				<Nothing />
+			}
+			<SwitchedPage shown={true} />
+			@if (props.messages) {
+				<p>after</p>
+			}
+		</>
+	},
+	'@switch': (props: PartsProps) => @{
+		<>
+			@switch (props.messages) {
+				@case true: {
+					<p>before</p>
+				}
+				@default: {
+					<Nothing />
+				}
+			}
+			<SwitchedPage shown={true} />
+			@switch (props.messages) {
+				@case true: {
+					<p>after</p>
+				}
+			}
+		</>
+	},
+	'@for': (props: PartsProps) => @{
+		<>
+			@for (const text of props.messages ? ['be', 'fore'] : []; key text) {
+				<b>{text as string}</b>
+			}
+			<SwitchedPage shown={true} />
+			@for (const text of props.messages ? ['after'] : []; key text) {
+				<p>{text as string}</p>
+			} @empty {
+				<Nothing />
+			}
+		</>
+	},
+	'@try': (props: PartsProps) => @{
+		<>
+			@try {
+				<FailingPart {...props} />
+			} @catch {
+				@if (props.messages) {
+					<p>before</p>
+				}
+			}
+			<SwitchedPage shown={true} />
+			@try {
+				@if (props.messages) {
+					<p>after</p>
+				} @else {
+					<Nothing />
+				}
+			} @pending {
+				<p>loading</p>
+			}
+		</>
+	},
+	'a value': (props: PartsProps) => @{
+		<>
+			{props.messages ? <p>before</p> : <Nothing />}
+			<SwitchedPage shown={true} />
+			{props.messages ? 'after' : null}
+		</>
+	},
+	'a component': (props: PartsProps) => @{
+		<>
+			<Nothing />
+			<Message {...props} text="before" />
+			<SwitchedPage shown={true} />
+			<Message {...props} text="after" />
+			<Nothing />
+		</>
+	},
+	'a part around the page': (props: PartsProps) => @{
+		<>
+			@if (props.messages) {
+				<p>before</p>
+			}
+			@if (props.page !== false) {
+				<SwitchedPage shown={true} />
+			} @else {
+				<p>closed</p>
+			}
+			@if (props.messages) {
+				<p>after</p>
+			}
+		</>
+	},
+};
+
+export function BoundaryTemplateClient(props: PartsProps & { kind: keyof typeof templateParts }) {
+	return createElement(Passthrough, {}, createElement(templateParts[props.kind], props));
+}
+
+BoundaryTemplateClient[HYDRATION_RANGE_BOUNDARY] = 'passthrough';
+
 interface HydratedCleanupProps extends CleanupProps {
 	/** What the layout effect of each message has seen. */
 	shown: string[];

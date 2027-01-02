@@ -12,6 +12,7 @@ import {
 	tryImplicitBail,
 } from './component-slots.js';
 import { hydrating } from '../hydration-flag.js';
+import { HYDRATION_PASSTHROUGH } from '../hydration-passthrough-driver.js';
 import {
 	// Read only on setAttribute's cold dangerouslySetInnerHTML arm.
 	VOID_ELEMENTS,
@@ -141,7 +142,6 @@ import {
 	usesFrontier,
 	placeAtCommit,
 	atCommit,
-	boundPassthroughSlot,
 	placeHydratedText,
 	queueRootDeletion,
 	setSlotBound,
@@ -733,12 +733,20 @@ export function childSlot(
 				  })
 				| null
 		)?.[HYDRATION_RANGE_BOUNDARY] !== 'owner';
-	// Reaching the selected owner through a value slot (for example a keyed list
-	// item) ends passthrough exactly as componentSlot does, so later siblings and
-	// boundaries know the server cursor has been handed off. The owner adopts
-	// whatever range the server rendered first, so its output need not fill it.
-	const passthroughOwner = hydration?.passthroughRanges === true && !hydrationTransparent;
-	if (passthroughOwner) hydration!.passthroughRanges = false;
+	// The selected owner adopts whatever range the server rendered first, so its
+	// output need not fill it. Passthrough goes on after it, as in componentSlot.
+	if (hydration?.passthroughRanges === true && !hydrationTransparent)
+		return HYDRATION_PASSTHROUGH!.owner(hydration!, parentBlock, childSlot, [
+			parentScope,
+			slotKey,
+			domParent,
+			value,
+			anchor,
+			ownEnd,
+			ownsHost,
+			compactable,
+			includeKeyedSingle,
+		]);
 	const iterable = iterableChildArray(value);
 	if (iterable !== null) value = iterable;
 	const preparedList =
@@ -946,7 +954,8 @@ export function childSlot(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
-		if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
+		if (hydrationTransparent)
+			HYDRATION_PASSTHROUGH!.bound(state, parentScope, domParent, hydration!);
 		// A host's first component child (an only-child hole leaving text, say)
 		// builds off-document under a committed Block, as a replacement does. An
 		// upgraded host adopts the children it has instead.
@@ -1205,7 +1214,7 @@ export function childSlot(
 							if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(prev!, null);
 							parent.removeChild(prev!);
 						}
-					} else if (node !== null) {
+					} else if (node !== null && !hydrationTransparent) {
 						domParent.insertBefore(node, anchor ?? null);
 					}
 				}
@@ -1560,7 +1569,12 @@ export function childSlot(
 		state.block = b;
 		if (hydrating && hydratingUpdate) {
 			ensureHydrationSlots().renderUpdate(hydration!, b);
-		} else if (hydrating && adoptedRange && !passthroughOwner && hostBody === null) {
+		} else if (
+			hydrating &&
+			adoptedRange &&
+			hydration!.passthroughOwner !== parentBlock &&
+			hostBody === null
+		) {
 			// The server may have rendered more in the range, for another value.
 			// (claimRange already settled a host's.)
 			ensureHydrationSlots().renderClaimed(hydration!, b, parentScope, slotKey);
@@ -1605,7 +1619,7 @@ export function childSlot(
 		renderText(parentBlock, state.text, str);
 		return;
 	}
-	if (hydration !== null && !hydratingUpdate) {
+	if (hydration !== null && !hydratingUpdate && !hydrationTransparent) {
 		// Adopt the server text sitting between our adopted markers. (An empty hole
 		// has no text node, but `str !== ''` here means the server emitted one.)
 		const n = hydration.node;
@@ -1625,7 +1639,9 @@ export function childSlot(
 			return;
 		}
 	}
-	insertSlotText(state, parentBlock, domParent, str);
+	// Outside the container owner, the value waits for its range (HydrationPassthrough.bound).
+	if (hydrationTransparent) state.text = document.createTextNode(str);
+	else insertSlotText(state, parentBlock, domParent, str);
 }
 
 /**
