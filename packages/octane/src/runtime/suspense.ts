@@ -78,6 +78,7 @@ import {
 	ensureHydrationSuspense,
 	ensureHydrationSlots,
 	BAGS_STAGED,
+	HOST_PLACE_UPGRADED,
 	CLIENT_CACHE_DRIVER,
 	setSliceState,
 	UNATTACHED_REFS,
@@ -124,6 +125,7 @@ import {
 	endDetachedBoundaryRender,
 	type EffectEventCommitAction,
 	COMMITTING_OWNER,
+	drainPassivesBeforeRender,
 } from './engine.js';
 import {
 	type EffectDepsSnapshot,
@@ -143,6 +145,9 @@ import {
 	type TrackedThenable,
 	isSuspenseException,
 	resumeOnSettle,
+	USE_READS,
+	USE_WAITS,
+	resetUseCounts,
 	blockIsAncestor,
 	useBatchImpl,
 } from './use.js';
@@ -194,6 +199,7 @@ import {
 	keepInlineCaughtError,
 	rootErrorHandlersFor,
 	registeredEnqueueInlineCaughtError,
+	reportWithCommit,
 	noteRecoverableHydrationError,
 } from './roots.js';
 import { isAdoptionControl, markHydrationDiscard } from './hydration-presentation.js';
@@ -1050,13 +1056,16 @@ function clearPassthroughTry(state: TrySlot): void {
  * Place `block`, a new arm of a passthrough boundary. While hydrating, it
  * renders into the boundary's parent without markers of its own. Under a
  * committed parent, or as the fallback that replaces server content (`fresh`),
- * it builds off-document, and its commit appends it as the arm it replaces
- * leaves. It then has a pair of its own, so that it can leave again.
+ * it builds off-document, and its commit appends it to the nearest range around
+ * the boundary as the arm it replaces leaves. It then has a pair of its own, so
+ * that it can leave again, alone or with that range.
  */
 function placePassthroughArm(state: TrySlot | ErrorSlot, block: Block, fresh = false): void {
 	const { parentBlock, domParent } = state;
 	if (!(fresh ? ROOT_RENDER_TRANSACTION !== null : usesFrontier(parentBlock, domParent))) return;
-	const frag = queueFrontier(block, domParent, null);
+	let range: Block | null = parentBlock;
+	while (range !== null && range.endMarker?.parentNode !== domParent) range = range.parentBlock;
+	const frag = queueFrontier(block, domParent, range && range.endMarker);
 	block.parentNode = frag;
 	block.startMarker = frag.appendChild(document.createComment('passthrough'));
 	block.endMarker = frag.appendChild(document.createComment('/passthrough'));
@@ -1110,6 +1119,16 @@ function mountPassthroughCatch(
 	}
 }
 
+/** The boundary's own @catch shows what its @pending throws. */
+function renderPassthroughPending(state: TrySlot, block: Block): void {
+	try {
+		renderBlock(block);
+	} catch (error) {
+		if (state.catchBody === null || isSuspenseException(error)) throw error;
+		mountPassthroughCatch(state, error, true);
+	}
+}
+
 function mountPassthroughPending(state: TrySlot, thenable: TrackedThenable<unknown>): void {
 	clearPassthroughTry(state);
 	if (state.block !== null) return;
@@ -1117,8 +1136,10 @@ function mountPassthroughPending(state: TrySlot, thenable: TrackedThenable<unkno
 	state.pendingThenable = thenable;
 	if (state.pendingBody !== null) {
 		const block = passthroughArm(state, state.pendingBody, undefined);
-		if (state.catchBody !== null) blockRare(block).leaveHandler = state.fail;
-		renderBlock(block);
+		if (state.catchBody !== null)
+			blockRare(block).leaveHandler = blockRare(block).tryHandler = state.fail;
+		renderPassthroughPending(state, block);
+		if (state.block !== block) return;
 	}
 	const retry = () => {
 		if (state.pendingThenable !== thenable || state.parentBlock.disposed) return;
@@ -1141,7 +1162,7 @@ function renderPassthroughTry(state: TrySlot): void {
 		if (state.block !== null && state.pendingBody !== null) {
 			state.block.body = state.pendingBody;
 			state.block.extra = state.env;
-			renderBlock(state.block);
+			renderPassthroughPending(state, state.block);
 		}
 		return;
 	}
@@ -1416,6 +1437,50 @@ const onlyLog =
 		if (late) logCaughtError(arm, error);
 	};
 
+/** What a boundary shows once its @catch no longer makes the root wait: always its newest error. */
+const WAITING_ERRORS = new WeakMap<TrySlot | ErrorSlot, () => void>();
+
+/** How much settled data use() has read in an attempt, or -1 if the attempt doesn't wait in a use(). */
+const readsOfAttempt = (readsBefore: number, waitsBefore: number): number =>
+	USE_WAITS === waitsBefore ? -1 : USE_READS - readsBefore;
+
+/** The root waits for the @catch of an error that comes only once. It shows when its data is there. */
+function showWaitingError<S extends TrySlot | ErrorSlot>(
+	state: S,
+	error: unknown,
+	switchToArm: (state: S, error: unknown, reportInline: boolean, mode: FailedMode) => void,
+	reads: number,
+): void {
+	const before = state.block;
+	let tries = 50;
+	const show = () => {
+		drainPassivesBeforeRender();
+		if (WAITING_ERRORS.get(state) !== show) return;
+		WAITING_ERRORS.delete(state);
+		if (state.block !== before || state.parentBlock.disposed) return;
+		const previous = reads;
+		const readsBefore = USE_READS;
+		const waitsBefore = USE_WAITS;
+		inBoundaryRender(state, () => {
+			switchToArm(state, error, false, 'urgent');
+			// Before the commit, whose effects can render something else.
+			reads = readsOfAttempt(readsBefore, waitsBefore);
+		});
+		// A promise that is thrown without use() may be new each time, so it gets only ten tries.
+		tries -= reads < 0 ? 5 : 1;
+		// If it waits in a use() again without more data, each try starts its request anew.
+		if (state.block === before && (reads < 0 || reads > previous) && tries > 0) wait();
+	};
+	const wait = () => {
+		const wakeable = state.parentBlock.idState.renderOwner?.wakeable;
+		if (!wakeable) return;
+		WAITING_ERRORS.set(state, show);
+		// A custom thenable can call back at once, and the commit may still be running.
+		resumeOnSettle(wakeable, () => queueMicrotask(show));
+	};
+	wait();
+}
+
 /**
  * Show an error of `state`'s body in its catch arm, and return that arm. A
  * cleanup of content the body deleted can throw after the boundary itself has
@@ -1438,6 +1503,7 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 		if (left) return;
 	}
 	if (ROOT_ERROR_HANDLERS) keepInlineCaughtError(state);
+	const report = ROOT_ERROR_HANDLERS && mode ? reportWithCommit(state.parentBlock, error) : null;
 	const before = state.block;
 	const replaced = state.branch === 0 ? before : null;
 	// This error takes the place of the one that the arm shows.
@@ -1452,10 +1518,17 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 			reportCaughtError(state.parentBlock, state.err);
 	}
 	const pending = COMMITTING_OWNER && state.next;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
 	switchToArm(state, error, false, mode);
 	const arm = state.block;
 	// The root waits for the new arm. The commit that is running still has to insert the one before.
-	if (ROOT_SUSPENSE && pending && arm === before) state.next = pending;
+	if (ROOT_SUSPENSE && arm === before) {
+		if (pending) state.next = pending;
+		// A failed render fails again with the next attempt. Every other error comes only once.
+		if (mode === undefined && before !== null)
+			showWaitingError(state, error, switchToArm, readsOfAttempt(readsBefore, waitsBefore));
+	}
 	// A cleanup runs only once, and a hidden arm may never show. If the root waits for the arm,
 	// it has put back what was there before. If another cleanup has failed in the meantime, its
 	// error has logged this one.
@@ -1471,12 +1544,13 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 	}
 	// An error of kept content is reported on the reveal. If the whole root waits instead,
 	// the content is back: branch is 1.
-	return CATCH_ARM_ENABLED &&
-		KEEP_FAILED_DRIVER &&
-		state.branch === 0 &&
-		(state as TrySlot).tryBlock
-		? null
-		: arm;
+	const shown =
+		CATCH_ARM_ENABLED && KEEP_FAILED_DRIVER && state.branch === 0 && (state as TrySlot).tryBlock
+			? null
+			: arm;
+	if (report === null) return shown;
+	report(shown);
+	return null;
 }
 
 // `unwindMark`: where the slice queue stood when the body began rendering. Its
@@ -2454,6 +2528,8 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 	const b = createTryBody(state, bStart, bEnd, armParent);
 	state.block = b;
 	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
 	try {
 		if (hydration !== null)
 			ensureHydrationSuspense().renderTryBody(hydration, b, state.catchBody !== null);
@@ -2475,6 +2551,7 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 		if (isHostContextRequest(err) || isAdoptionControl(err)) throw err;
 		if (isSuspenseException(err)) {
 			if (state.propagateSuspense) throw err;
+			resetUseCounts(readsBefore, waitsBefore);
 			handleSuspense(state, err.thenable, b);
 		} else {
 			if (state.tryBlock) {
@@ -3093,7 +3170,7 @@ function mountPendingBody(state: TrySlot): boolean {
 		);
 		b.idState = state.idState;
 		blockRare(b).trySlot = state;
-		if (state.catchBody !== null) b.rare!.leaveHandler = state.fail;
+		if (state.catchBody !== null) b.rare!.leaveHandler = b.rare!.tryHandler = state.fail;
 		state.block = b;
 		try {
 			renderBlock(b);
@@ -3103,7 +3180,7 @@ function mountPendingBody(state: TrySlot): boolean {
 				unmountBlock(state.block);
 				state.block = null;
 			}
-			switchToCatch(state, err);
+			switchToCatch(state, err, true);
 			return false;
 		}
 	}
@@ -3131,7 +3208,7 @@ export function refreshPendingBody(state: TrySlot): void {
 		if (forwardFallbackSuspension(pendingBlock, err)) return;
 		unmountBlock(pendingBlock);
 		state.block = null;
-		switchToCatch(state, err);
+		switchToCatch(state, err, true);
 	}
 }
 
@@ -3186,9 +3263,9 @@ function commitResume(state: TrySlot): void {
  * not its render, writes the DOM, and a suspended retry touches none. One that
  * runs inside a render already joins that render's transaction.
  */
-export function inBoundaryRender<A extends unknown[]>(
-	state: TrySlot,
-	run: (state: TrySlot, ...args: A) => void,
+export function inBoundaryRender<S extends TrySlot | ErrorSlot, A extends unknown[]>(
+	state: S,
+	run: (state: S, ...args: A) => void,
 	...args: A
 ): void {
 	const frame = ROOT_RENDER_TRANSACTION === null ? beginDetachedBoundaryRender(state) : null;
@@ -3720,6 +3797,8 @@ function listenForResume(owner: ResumeOwner, thenable: TrackedThenable<any>): vo
 }
 
 function requestReset(state: TrySlot | ErrorSlot): void {
+	// The @catch may still wait for data. Its message must not show after the reset.
+	if (ROOT_SUSPENSE) WAITING_ERRORS.delete(state);
 	if (state.parentBlock.disposed || state.branch > 0) return;
 	// The content waits behind the @catch. It can have a new request by now.
 	if (state.branch < 0) return scheduleRender(state.parentBlock);
@@ -4001,24 +4080,28 @@ export function switchToCatch(
 
 /**
  * Drop the commit work queued for a try body the catch arm replaces: its bags'
- * writes and its slots' structure, from any render of it in this transaction
- * (#2043). None of it may reach the page. Deletions stay (dropRootOps).
+ * writes, its slots' structure and the place of its upgraded lists, from any
+ * render of it in this transaction (#2043). None of it may reach the page.
+ * Deletions stay (dropRootOps).
  */
 function dropBodyOps(transaction: RootRenderTransaction, body: Block): void {
 	const ops = transaction.ops;
 	for (let i = 0; i < ops.length; i += 2) {
 		const target = ops[i + 1];
 		const slot = ops[i] === applySlotNext;
+		const bag = BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE;
 		const owner: Block | null | undefined = slot
 			? target.next?.owner
-			: BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE
+			: bag
 				? target.next[target.$ & BAG_SIZE]?.block
-				: null;
+				: ops[i] === HOST_PLACE_UPGRADED
+					? target[1]
+					: null;
 		if (owner == null || !blockIsAncestor(body, owner)) continue;
 		ops[i] = slot ? applyOutgoing : noop;
 		ops[i + 1] = slot ? slotDeletions(target.next) : null;
 		if (slot) target.next = null;
-		else target.$ &= BAG_SIZE;
+		else if (bag) target.$ &= BAG_SIZE;
 	}
 }
 
@@ -4220,8 +4303,7 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 			try {
 				const outer = parent(nextError, caught.currentRenderMode ?? 'urgent');
 				// If that @catch waits, the root can drop this attempt. The next one reports the error.
-				if (owner?.generation === attempt)
-					reportCaughtError(state.parentBlock, nextError, outer, true);
+				if (owner?.generation === attempt) reportCaughtError(state.parentBlock, nextError, outer);
 			} finally {
 				// Another renderer may have taken it: no boundary cleared this.
 				FALLBACK_FAILED = false;
@@ -4347,7 +4429,7 @@ export function handleRenderError(block: Block, err: any, mode = block.currentRe
 	if (CATCH_ARM_ENABLED) {
 		const h = findTryHandler(block);
 		if (h) {
-			reportCaughtError(block, err, h(err, mode ?? 'urgent'), true);
+			reportCaughtError(block, err, h(err, mode ?? 'urgent'));
 			return;
 		}
 	}

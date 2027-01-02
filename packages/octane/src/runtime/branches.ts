@@ -46,6 +46,8 @@ import {
 } from './render.js';
 import { removeRange } from './lists.js';
 import {
+	atCommit,
+	boundPassthroughSlot,
 	slotNext,
 	slotFrontier,
 	queueFrontier,
@@ -307,6 +309,14 @@ function renderMarkerlessArm(
 	finalizeMarkerlessBranch(state, parent, scope, marker, before, end, true);
 	if (parent !== domParent)
 		releaseFrontierSentinel(scope, parent as DocumentFragment, end as Comment, after);
+}
+
+/** Before the retry of an arm without content: a dropped one leaves it without a bound again. */
+function journalPendingArm(state: BranchSlot, block: Block): void {
+	journalRootSlot(state);
+	journalRootProperty(block, 'startMarker', block.startMarker);
+	journalRootProperty(block, 'endMarker', block.endMarker);
+	journalRootProperty(block, 'exclusiveMarkers', block.exclusiveMarkers);
 }
 
 /**
@@ -1142,14 +1152,18 @@ function renderBranchSlot(
 		if (state.block.extra !== env) journalRootProperty(state.block, 'extra', state.block.extra);
 		state.block.body = body!;
 		state.block.extra = env;
-		if (state.unfinalized) renderMarkerlessArm(state, domParent, state.block, marker);
-		else renderBlock(state.block);
+		if (state.unfinalized) {
+			journalPendingArm(state, state.block);
+			renderMarkerlessArm(state, domParent, state.block, marker);
+		} else renderBlock(state.block);
 	} else if (state.lite !== null) {
 		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 			__profileArm(false);
 		// Same lite arm. Its body and env arrive with every owner render.
-		if (state.unfinalized) renderMarkerlessArm(state, domParent, state.lite, marker, body!, env);
-		else renderLiteArm(state.lite, body!, env);
+		if (state.unfinalized) {
+			journalPendingArm(state, state.lite.block);
+			renderMarkerlessArm(state, domParent, state.lite, marker, body!, env);
+		} else renderLiteArm(state.lite, body!, env);
 	}
 	// Hydration consumed the whole outer control-flow slot, not only the active
 	// branch nested inside it. Park the shared cursor after that outer range so a
@@ -1253,6 +1267,7 @@ export function ifBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
 	}
 	const next: 0 | 1 = cond ? 1 : 0;
 	renderBranchSlot(
@@ -1361,6 +1376,7 @@ export function switchBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
 	}
 	// Pick the first matching case, or fall back to default.
 	let nextIdx = -2;
