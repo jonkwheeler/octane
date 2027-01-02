@@ -918,7 +918,8 @@ export function renderBlockInner(block: Block, replay: boolean): true | undefine
 			if (EFFECT_EVENT_UPDATES_USED && rare.eventRender !== 0) rare.eventRender++;
 			if (ROOT_SUSPENSE) {
 				rare.thenableIdx = 0;
-				// Negative: nothing has changed since this render began (inputChanged).
+				// Negative until something changes in this render (inputChanged). If the last
+				// render finished and left it negative, its answer wasn't late: count from 0.
 				if (rare.inputChanges !== 0) {
 					if (rare.calmTimer !== undefined) clearHostTimeout(rare.calmTimer);
 					rare.inputChanges =
