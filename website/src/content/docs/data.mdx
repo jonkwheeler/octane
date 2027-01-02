@@ -636,6 +636,12 @@ can determine how long the screen takes to load. If a child sits inside an
 starts only after the project arrives. On a slow connection, the user
 waits for two round trips.
 
+Components next to each other in one `@try` block wait for each other too.
+While the first `useRead` is loading, the components after it haven't
+rendered, so they haven't asked for their data. Three of them take three
+round trips. If each has an `@try` block of its own, their requests start
+together.
+
 If the route already has the project ID, it can start all the reads that
 use that ID before rendering the screen. The components read as usual,
 and each part of the screen keeps its own cache entry and can load or

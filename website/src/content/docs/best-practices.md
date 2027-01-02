@@ -1044,6 +1044,8 @@ export function ProfilePage({ id }: { id: string }) @{
 
 Both `fetchProfile` and `fetchPosts` need only the user ID, so they start together. `fetchAvatar` needs `profile.avatarId`, so it waits for the profile.
 
+This is about the reads of one component. When several components with their own reads share one boundary, the second one often asks only after the first has its data. Give each component its own boundary, or start the requests in the route. The [differences from React](https://github.com/octanejs/octane/blob/main/docs/differences-from-react.md#several-components-in-one-boundary) list when the compiler starts them together anyway.
+
 ### Put boundaries where the loading state belongs
 
 Think about how much of the page should show a loading message if one panel is slow. A boundary around the panel lets the rest of the page stay usable, even if the request fails. In a template, `@try` with `@pending` and `@catch` gives you Suspense and an error boundary in one place. The `@catch` arm receives the error and a `reset` function you can wire to a retry button. You can also use the `Suspense` and `ErrorBoundary` components directly.

@@ -88,8 +88,9 @@ choices, not gaps, and they are written down in
   `use()` at their declarations, including local `.then` chains. Use `cache(fn)`
   to share a result across client components and transition preloads or
   within one [server render](./docs/ssr.md#share-data-within-one-server-render).
-  Independent requests start together, one suspension per stratum, and descendant
-  fetch trees prefetch while an ancestor is still suspended.
+  Independent requests in a component start together, one suspension per stratum.
+  Descendant fetch trees prefetch while an ancestor is still suspended
+  [if the compiler can prove them](./docs/differences-from-react.md#several-components-in-one-boundary).
 - **Streaming SSR and byte-stable hydration**, with out-of-order Suspense
   flushing over Node or web streams, or buffered and static rendering when you
   want it.

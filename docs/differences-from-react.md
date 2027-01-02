@@ -2120,7 +2120,7 @@ cache, including static markup. This does not require Server Components.
 Without async storage, calls after an `await` run uncached. `cacheSignal()`
 returns `null` on both entry points.
 
-## Parallel `use()`: no suspense waterfalls
+## Parallel `use()`: requests that start together
 
 The compiler always applies its
 [parallel-`use()` transform](./suspense-parallel-use-plan.md). When it can prove
@@ -2182,7 +2182,7 @@ dashboard fixture reads eight resources — seven independent, one truly depende
 | Shape | Current behavior |
 | --- | --- |
 | Independent `use()` calls inside an imported custom hook | Start together: plain TypeScript custom hooks get the same memoize-and-batch treatment as component-local `use()` |
-| Adjacent async children under a parent with no `use()` | Start together: child warm plans register with active ancestors, so the first suspending descendant starts its siblings |
+| Adjacent async children under a parent with no `use()` | Start together: child warm plans register with active ancestors, so the first suspending descendant starts its siblings. This needs [three conditions](#several-components-in-one-boundary) |
 | A transition-wrapped update | Holds the boundary whole: no mixed old/new state, matching React |
 
 All three reach the workload's true dependency floor — 2 waves and 8 requests for
@@ -2226,6 +2226,62 @@ subscriptions and DOM bindings until the transition commits, while the renders
 that fold the transition read its pending value. Urgent writes rebase as state
 updates do, and two transitions that write the same signal commit together. See
 [signals](./signals.md).
+
+### Several components in one boundary
+
+When a component suspends, the render of its boundary ends there. The components
+after it haven't run yet, so they haven't asked for their data. The compiler can
+start their requests anyway, but only when all three of these hold:
+
+1. The component that suspends first reads its data with
+   `const data = use(load(id))` in its own body.
+2. So does each component whose request should start with it. `useRead()` from
+   `octane/data`, `{use(load(id))}` in the template and a `use()` inside a custom
+   hook don't count.
+3. The component that renders them passes them only values from its own props or
+   from the module. State and other local variables don't count. Neither does a
+   boundary that stands in the children of another component, such as `<Layout>`.
+
+```tsrx
+// Profile, Posts and Friends each read with `const data = use(load(id))`.
+function Panels({ id }: { id: string }) @{
+	// `id` is a prop: the three requests start together.
+	@try {
+		<div>
+			<Profile id={id} />
+			<Posts id={id} />
+			<Friends id={id} />
+		</div>
+	} @pending {
+		<p>Loading</p>
+	}
+}
+
+function Page() @{
+	const [id, setId] = useState('1');
+	// `id` is state: each request waits for the one before it.
+	@try {
+		<div>
+			<Profile id={id} />
+			<Posts id={id} />
+			<Friends id={id} />
+		</div>
+	} @pending {
+		<p>Loading</p>
+	}
+}
+```
+
+Otherwise the requests start one after another, in the browser and in
+streaming and prerendering on the server. React 19 starts them together on a
+first load if the promises are cached. To start them together in Octane, whatever
+form the components use:
+
+- **Start them in the route, before the screen renders.** With `octane/data`,
+  that's `store.prefetch(read, input)`.
+- **Give each component its own `@try`.** One boundary doesn't wait for another.
+- **Use one read for the whole screen.** It's a single request, and the screen
+  waits for its slowest part.
 
 ## Root component entry points and container ownership
 
