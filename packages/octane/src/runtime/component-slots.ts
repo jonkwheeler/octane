@@ -182,6 +182,7 @@ import {
 	usesFrontier,
 	queueSlotDeletion,
 	placeAtCommit,
+	markerPending,
 	queueRootDeletion,
 	setSlotBound,
 } from './commit.js';
@@ -1990,8 +1991,9 @@ export function clearChildContent(state: ChildSlot): void {
 					retireRootBlock(item);
 				}
 				if (oldList.emptyBlock !== null) retireRootBlock(oldList.emptyBlock);
-				// Its rows of this render land with its own commit entry.
-				if (oldList.next?.tx === transaction)
+				// Its rows of this render land with its own commit entry, or with the
+				// upgrade of its host, which also puts its markers in.
+				if (oldList.next?.tx === transaction || markerPending(oldList.end))
 					queueRootDeletion(
 						oldList,
 						state.ownerHost !== null ? oldList.start : (from ?? null),

@@ -78,6 +78,7 @@ import {
 	ensureHydrationSuspense,
 	ensureHydrationSlots,
 	BAGS_STAGED,
+	HOST_PLACE_UPGRADED,
 	CLIENT_CACHE_DRIVER,
 	setSliceState,
 	UNATTACHED_REFS,
@@ -1115,6 +1116,16 @@ function mountPassthroughCatch(
 	}
 }
 
+/** The boundary's own @catch shows what its @pending throws. */
+function renderPassthroughPending(state: TrySlot, block: Block): void {
+	try {
+		renderBlock(block);
+	} catch (error) {
+		if (state.catchBody === null || isSuspenseException(error)) throw error;
+		mountPassthroughCatch(state, error, true);
+	}
+}
+
 function mountPassthroughPending(state: TrySlot, thenable: TrackedThenable<unknown>): void {
 	clearPassthroughTry(state);
 	if (state.block !== null) return;
@@ -1122,8 +1133,10 @@ function mountPassthroughPending(state: TrySlot, thenable: TrackedThenable<unkno
 	state.pendingThenable = thenable;
 	if (state.pendingBody !== null) {
 		const block = passthroughArm(state, state.pendingBody, undefined);
-		if (state.catchBody !== null) blockRare(block).leaveHandler = state.fail;
-		renderBlock(block);
+		if (state.catchBody !== null)
+			blockRare(block).leaveHandler = blockRare(block).tryHandler = state.fail;
+		renderPassthroughPending(state, block);
+		if (state.block !== block) return;
 	}
 	const retry = () => {
 		if (state.pendingThenable !== thenable || state.parentBlock.disposed) return;
@@ -1146,7 +1159,7 @@ function renderPassthroughTry(state: TrySlot): void {
 		if (state.block !== null && state.pendingBody !== null) {
 			state.block.body = state.pendingBody;
 			state.block.extra = state.env;
-			renderBlock(state.block);
+			renderPassthroughPending(state, state.block);
 		}
 		return;
 	}
@@ -3152,7 +3165,7 @@ function mountPendingBody(state: TrySlot): boolean {
 		);
 		b.idState = state.idState;
 		blockRare(b).trySlot = state;
-		if (state.catchBody !== null) b.rare!.leaveHandler = state.fail;
+		if (state.catchBody !== null) b.rare!.leaveHandler = b.rare!.tryHandler = state.fail;
 		state.block = b;
 		try {
 			renderBlock(b);
@@ -3162,7 +3175,7 @@ function mountPendingBody(state: TrySlot): boolean {
 				unmountBlock(state.block);
 				state.block = null;
 			}
-			switchToCatch(state, err);
+			switchToCatch(state, err, true);
 			return false;
 		}
 	}
@@ -3190,7 +3203,7 @@ export function refreshPendingBody(state: TrySlot): void {
 		if (forwardFallbackSuspension(pendingBlock, err)) return;
 		unmountBlock(pendingBlock);
 		state.block = null;
-		switchToCatch(state, err);
+		switchToCatch(state, err, true);
 	}
 }
 
@@ -4062,24 +4075,28 @@ export function switchToCatch(
 
 /**
  * Drop the commit work queued for a try body the catch arm replaces: its bags'
- * writes and its slots' structure, from any render of it in this transaction
- * (#2043). None of it may reach the page. Deletions stay (dropRootOps).
+ * writes, its slots' structure and the place of its upgraded lists, from any
+ * render of it in this transaction (#2043). None of it may reach the page.
+ * Deletions stay (dropRootOps).
  */
 function dropBodyOps(transaction: RootRenderTransaction, body: Block): void {
 	const ops = transaction.ops;
 	for (let i = 0; i < ops.length; i += 2) {
 		const target = ops[i + 1];
 		const slot = ops[i] === applySlotNext;
+		const bag = BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE;
 		const owner: Block | null | undefined = slot
 			? target.next?.owner
-			: BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE
+			: bag
 				? target.next[target.$ & BAG_SIZE]?.block
-				: null;
+				: ops[i] === HOST_PLACE_UPGRADED
+					? target[1]
+					: null;
 		if (owner == null || !blockIsAncestor(body, owner)) continue;
 		ops[i] = slot ? applyOutgoing : noop;
 		ops[i + 1] = slot ? slotDeletions(target.next) : null;
 		if (slot) target.next = null;
-		else target.$ &= BAG_SIZE;
+		else if (bag) target.$ &= BAG_SIZE;
 	}
 }
 
