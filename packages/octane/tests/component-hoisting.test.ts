@@ -179,6 +179,83 @@ describe('component hoisting (reference above declaration)', () => {
 	});
 });
 
+// An entry file often calls `start()` at the top, with everything it uses below.
+describe('component hoisting (used above through functions below)', () => {
+	const app = 'function App() @{ <p>app</p> }';
+	const forms = {
+		'a function': `start(); ${app} function start() { show(App); }`,
+		'several functions': `
+			start();
+			${app}
+			function start() { mount(); }
+			function mount() { show(App); }
+		`,
+		'an exported function': `start(); export ${app} export function start() { show(App); }`,
+		'an object': `show(pages().home); ${app} function pages() { return { home: App }; }`,
+		'an array': `show(pages()[0]); ${app} function pages() { return [App]; }`,
+		'an arrow function above': `
+			const api = { open: () => start() };
+			api.open();
+			${app}
+			function start() { show(App); }
+		`,
+		'another component': `
+			show(App);
+			function Text() @{ <>app</> }
+			function App() @{ <p><Text /></p> }
+		`,
+		'uncommon names': `
+			$start();
+			function App$1() @{ <p>app</p> }
+			function $start() { show(App$1); }
+		`,
+	};
+	for (const mode of ['client', 'server'] as const) {
+		it.each(Object.entries(forms))(`renders a component that %s names (${mode})`, (_, source) => {
+			let html = '';
+			const show = (Component: any) => {
+				if (mode === 'server') {
+					html = ServerRuntime.renderToString(Component).html;
+				} else {
+					const mounted = mount(Component);
+					html = mounted.container.innerHTML;
+					mounted.unmount();
+				}
+			};
+			loadCompiledFixtureSource(`import { show } from 'show';\n${source}`, {
+				id: 'entry.tsrx',
+				mode,
+				runtimeModules: { show: { show } },
+			});
+			expect(html.replace(/<!--.*?-->/g, '')).toBe('<p>app</p>');
+		});
+
+		it(`keeps the const form when nothing above runs the functions (${mode})`, () => {
+			const source = `
+				export { open };
+				export type Open = typeof open;
+				function Dialog() @{ <p>dialog</p> }
+				function open() { return Dialog; }
+			`;
+			const { code } = compile(source, 'dialog.tsrx', { mode });
+			expect(code).toMatch(/^const Dialog = /m);
+		});
+
+		// A route splitter moves the page and what only the page uses. A function
+		// declaration's marks would keep the latter in the route's own module.
+		it(`keeps the const form of what an exported route's page uses (${mode})`, () => {
+			const source = `
+				export const Route = createFileRoute('/')({ component: Home });
+				function Row() @{ <p>row</p> }
+				function Home() @{ <div><Row /></div> }
+			`;
+			const { code } = compile(source, 'index.tsrx', { mode });
+			expect(code).toMatch(/^const Row = /m);
+			expect(code).toMatch(/^function Home\(/m);
+		});
+	}
+});
+
 // Emission-shape pins for two hoisting-path hazards. These assert narrow,
 // consumer-observable properties of the compiled module (stamp ordering and
 // declaration form), not full snapshots.

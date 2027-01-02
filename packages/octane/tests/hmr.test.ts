@@ -105,7 +105,7 @@ async function compileHmrModule(
 					return `const { ${properties} } = modules[${JSON.stringify(request)}];`;
 				},
 			)
-			.replace(/\bexport (let|const) /g, '$1 ')
+			.replace(/\bexport (let|const|function) /g, '$1 ')
 			// Verbatim return-JSX functions emit `function X … export { X };`
 			// instead of `export let X = …`; drop the list form the same way.
 			.replace(/^export\s*\{[^}]*\};?\s*$/gm, '')
@@ -1616,6 +1616,32 @@ export function Value() @{
 			};
 		`;
 		const hot = webpackHotModule('/src/App.tsx');
+		const r = mount(await hot.load(source(1)));
+		try {
+			r.click('#bump');
+			expect(r.find('#bump').textContent).toBe('v1:1');
+			await hot.load(source(2));
+			flushSync(() => {});
+			expect(hot.accepted).toBe(true);
+			expect(hot.invalidated).toBe(false);
+			expect(r.find('#bump').textContent).toBe('v2:1');
+		} finally {
+			r.unmount();
+		}
+	});
+
+	// `pages()` runs before the component is declared, so that stays a function declaration.
+	it('hot-updates a component declared below what uses it, keeping its state', async () => {
+		const source = (version: number) => `
+			import { useState } from 'octane';
+			const names = pages().map((page) => page.name);
+			export function App() @{
+				const [count, setCount] = useState(0);
+				<button id="bump" onClick={() => setCount(count + 1)}>{'v${version}:' + count}</button>
+			}
+			function pages() { return [App]; }
+		`;
+		const hot = webpackHotModule('/src/App.tsrx');
 		const r = mount(await hot.load(source(1)));
 		try {
 			r.click('#bump');

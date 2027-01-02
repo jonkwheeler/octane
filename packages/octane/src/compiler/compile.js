@@ -20409,50 +20409,107 @@ function stripNonReferenceText(source) {
 	);
 }
 
+// Identifiers, with any `$` and non-ASCII letter in them.
 const EARLY_COMPONENT_REFERENCE_SCAN =
-	/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|\b([A-Za-z_]\w*)\b/g;
+	/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|([\w$\u0080-\uffff]+)/g;
 const PLAIN_EARLY_COMPONENT_NAME = /^[A-Za-z_]\w*$/;
 
+/** What `statement` declares, exported or not. */
+function moduleDeclaration(statement) {
+	return statement.type === 'ExportNamedDeclaration' ||
+		statement.type === 'ExportDefaultDeclaration'
+		? statement.declaration
+		: statement;
+}
+
+/** Whether `statement` runs as the module does, and may use what it names. */
+function runsWithModule(statement) {
+	const declaration = moduleDeclaration(statement);
+	return (
+		declaration != null &&
+		!/^(?:Function|Import|ExportAll|TSDeclareFunction|TSInterface|TSTypeAlias)/.test(
+			declaration.type,
+		)
+	);
+}
+
 /**
- * Record the first source occurrence of every ordinary component identifier in
- * one module scan. Strings and comments stay invisible, while template literals
- * deliberately remain visible for the TDZ-safety reason above.
+ * Record where code may first use every ordinary component of the module, in one
+ * scan. That's the first occurrence of its name, or a statement that gets to it
+ * through functions below, since those can be called before they're declared:
+ *
+ *	start();
+ *	function App() @{ … }
+ *	function start() { createRoot(document.body).render(App); }
+ *
+ * Strings and comments stay invisible, while template literals deliberately
+ * remain visible for the TDZ-safety reason above.
  */
 function collectEarlyComponentReferenceOffsets(source, body) {
-	const names = new Set();
+	const components = new Set();
 	for (const statement of body) {
-		const declaration =
-			statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportDefaultDeclaration'
-				? statement.declaration
-				: statement;
+		const declaration = moduleDeclaration(statement);
 		if (
 			declaration?.id?.type === 'Identifier' &&
-			(isComponentFunction(declaration) || isReturnJsxFunction(declaration)) &&
-			PLAIN_EARLY_COMPONENT_NAME.test(declaration.id.name)
-		) {
-			names.add(declaration.id.name);
-		}
+			(isComponentFunction(declaration) || isReturnJsxFunction(declaration))
+		)
+			components.add(declaration.id.name);
 	}
-	if (names.size === 0) return null;
+	if (components.size === 0) return null;
+
+	// The authored statements in order. Those that earlier passes have put in
+	// front carry the position of the code that they're for: of two with the same
+	// position the last is authored, and one inside another isn't.
+	let end = 0;
+	const statements = body
+		.filter((statement) => typeof statement.start === 'number')
+		.reverse()
+		.sort((a, b) => a.start - b.start || b.end - a.end)
+		.filter((statement) => statement.start >= end && ((end = statement.end), true));
+	const functions = new Map();
+	statements.forEach((statement, index) => {
+		const declaration = moduleDeclaration(statement);
+		if (declaration?.type === 'FunctionDeclaration' && declaration.id)
+			functions.set(declaration.id.name, index);
+	});
 
 	const offsets = new Map();
+	// What each statement names of both.
+	const named = statements.map(() => new Set());
+	let index = 0;
 	for (const match of source.matchAll(EARLY_COMPONENT_REFERENCE_SCAN)) {
 		const name = match[1];
-		if (name !== undefined && names.has(name) && !offsets.has(name)) {
-			offsets.set(name, match.index);
-			if (offsets.size === names.size) break;
-		}
+		if (!components.has(name) && !functions.has(name)) continue;
+		while (match.index >= statements[index + 1]?.start) index++;
+		named[index]?.add(name);
+		if (components.has(name) && !offsets.has(name)) offsets.set(name, match.index);
 	}
+	const reached = new Set();
+	const reachedByExports = new Set();
+	const reach = (statement, from, seen) => {
+		for (const name of named[statement]) {
+			if (seen.has(name)) continue;
+			if (offsets.get(name) > from) offsets.set(name, from);
+			// Another module renders what an exported value names, such as a route's
+			// page. What that page uses can stay a const, which a route splitter moves
+			// along with it.
+			if (seen === reachedByExports && components.has(name)) continue;
+			seen.add(name);
+			if (functions.has(name)) reach(functions.get(name), from, seen);
+		}
+	};
+	statements.forEach((statement, at) => {
+		if (!runsWithModule(statement)) return;
+		reach(at, statement.start, statement.type.startsWith('Export') ? reachedByExports : reached);
+	});
 	return offsets;
 }
 
 function componentReferencedAboveDeclaration(ctx, node, name) {
 	const start = node.start;
 	if (typeof start !== 'number' || typeof ctx.mapSource !== 'string') return false;
-	if (PLAIN_EARLY_COMPONENT_NAME.test(name)) {
-		const first = ctx.earlyComponentReferenceOffsets?.get(name);
-		return first !== undefined && first < start;
-	}
+	if (ctx.earlyComponentReferenceOffsets?.get(name) < start) return true;
+	if (PLAIN_EARLY_COMPONENT_NAME.test(name)) return false;
 	// Preserve the historical \b behavior for uncommon $, Unicode, and other
 	// parser-supported identifier spellings without taxing ordinary modules.
 	return new RegExp(`\\b${name.replace(/\$/g, '\\$')}\\b`).test(
