@@ -54,6 +54,12 @@ export function moduleCapturesForHydrateAst(ast) {
 	return splitModuleCaptures.get(ast);
 }
 
+// A part's calls are not in the page's module, nor the page's in the part's.
+const authoredModules = new WeakMap();
+export function authoredModuleForHydrateAst(ast) {
+	return authoredModules.get(ast);
+}
+
 // The client extraction frontier splits every enabled, non-static boundary.
 // A disabled boundary is transparent to its children; a permanent-static one
 // hides its whole subtree from later extraction.
@@ -1141,6 +1147,13 @@ function visitJsxTag(name, visitIdentifier) {
 	}
 }
 
+const ASSIGNING_TYPES = new Set([
+	'AssignmentExpression',
+	'UpdateExpression',
+	'ForInStatement',
+	'ForOfStatement',
+]);
+
 /** Collect names whose values must cross from the parent module into a queried child. */
 function collectCaptures(
 	nodes,
@@ -1148,6 +1161,7 @@ function collectCaptures(
 	shadowedImports = new Set(),
 	additionalBindings = null,
 	skipTypeScript = false,
+	assignments = null,
 ) {
 	const captures = new Set();
 	const scopes = [];
@@ -1230,6 +1244,11 @@ function collectCaptures(
 		if (node.type === 'Identifier') {
 			reference(node);
 			return;
+		}
+		if (assignments !== null && ASSIGNING_TYPES.has(node.type)) {
+			const names = new Set();
+			collectBindingNames(unwrapExpression(node.left ?? node.argument), names);
+			for (const name of names) if (!isBound(name)) assignments.set(name, node);
 		}
 		if (node.type === 'JSXElement' || node.type === 'Element') {
 			visitJsxTag(node.openingElement?.name ?? node.name, reference);
@@ -2077,6 +2096,29 @@ function extractedModuleAst(
 		[],
 		true,
 	).body;
+	// The child module receives its captures as constants. Nested split and static
+	// children are already replaced here, so only code of this module counts.
+	const assignments = new Map();
+	collectCaptures(
+		fragmentChildren,
+		analysis.imports.importBindings,
+		boundary.shadowedImports,
+		moduleBindings.size === 0 ? null : moduleBindings,
+		analysis.skipTypeScript,
+		assignments,
+	);
+	for (const [name, node] of assignments) {
+		throw extractionError(
+			'OCTANE_HYDRATE_CAPTURE_ASSIGNMENT',
+			boundary.filename,
+			node,
+			`a split child cannot assign \`${name}\`, because it only receives its value. ${
+				boundary.independent
+					? 'Keep it in the state of a child component'
+					: 'Keep it in state, assign it in a function outside the boundary, or set `split={false}`'
+			}`,
+		);
+	}
 	const setup =
 		captures.length === 0
 			? []
@@ -2637,6 +2679,7 @@ export function prepareHydrateBoundaries(
 	const templateTags = hydrateTemplateTags(analysis.boundaries, isCompiledSplitHydrateBoundary);
 	if (templateTags.size > 0) compiledSplitHydrateTags.set(ast, templateTags);
 	certifySplitContexts(ast, contexts, captureBindings);
+	authoredModules.set(ast, analysis.ast);
 	return {
 		ast,
 		boundaryPath,

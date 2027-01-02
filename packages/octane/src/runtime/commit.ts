@@ -451,8 +451,12 @@ export function applySlotNext(slot: { next: SlotNext | null }): void {
 	// A deletion cleanup can unmount the slot's owner before its content lands.
 	if (members === null || (next.owner !== null && next.owner.disposed)) return;
 	const frag = next.frag;
-	// A branch arm's detached root lands alone, with no members to rehome.
-	if (frag !== null || next.root !== null) parent.insertBefore(frag ?? next.root!, before);
+	// A branch arm's detached root lands alone, with no members to rehome. An
+	// empty fragment lands nowhere: the render that opened it suspended, and
+	// `before` can be a node of the next row, which may have left just now.
+	const landing = frag ?? next.root;
+	if (landing !== null && !(ROOT_SUSPENSE && landing === frag && getFirstChild(landing) === null))
+		parent.insertBefore(landing, before);
 	for (let i = 0; i < members.length; i += 2) {
 		const member = members[i];
 		const from = members[i + 1];
@@ -562,7 +566,15 @@ const placeMarker = function placeMarker(node: Node): void {
 	parent.insertBefore(node, before);
 };
 
-/** Whether `node` is a marker still to be placed (placeAtCommit). */
+/**
+ * Name the parent that an upgraded host's commit puts its list's end in
+ * (placeUpgradedList), for the rest of the render.
+ */
+export function expectMarker(parent: Node, node: Node): void {
+	(PENDING_MARKERS ??= new WeakMap()).set(node, [parent, null]);
+}
+
+/** Whether `node` is a marker still to be placed (placeAtCommit, expectMarker). */
 export function markerPending(node: Node): boolean {
 	return PENDING_MARKERS !== null && node.parentNode === null && PENDING_MARKERS.has(node);
 }
@@ -585,6 +597,30 @@ export function markerParent(node: Node): Node | null {
 export function discardMarker(node: Node): void {
 	if (markerPending(node)) PENDING_MARKERS!.delete(node);
 	else (node as ChildNode).remove();
+}
+
+/**
+ * At commit, lend `slot` and its Block the nearest pair around them in
+ * `parent`. A render that hydrates above the server's ranges makes them without
+ * comments (passthroughRanges), except for a list. Without a pair around it,
+ * the slot has all of `parent`.
+ */
+export function boundPassthroughSlot([slot, range, parent]: [
+	slot: { start: Node | null; end: Node | null; block: Block | null },
+	range: Block | null,
+	parent: Node,
+]): void {
+	if (slot.start !== null) return;
+	while (range !== null && (range.startMarker == null || range.endMarker?.parentNode !== parent))
+		range = range.parentBlock;
+	if (range === null) return;
+	slot.start = range.startMarker;
+	slot.end = range.endMarker;
+	const block = slot.block;
+	if (block === null) return;
+	block.startMarker = range.startMarker;
+	block.endMarker = range.endMarker;
+	block.exclusiveMarkers = true;
 }
 
 /** The node after `node` in the server DOM, for a marker still to be placed too (markerPosition). */
@@ -686,8 +722,14 @@ export function applyOutgoing(out: any[], parent?: Node): void {
 function releaseOutgoing(owner: any): void {
 	if (typeof owner === 'function') owner();
 	else if (SLOTS_REGISTERED && owner.__kind !== undefined) unmountSlot(owner, false, false);
-	else if (owner.block === owner) unmountBlock(owner, false);
-	else if (UNMOUNT_LITE_ARM) releaseLiteArm(owner);
+	else if (owner.block === owner) {
+		// Hydrated content without markers (passthrough) has no range to delete: what is in
+		// it removes its own nodes. No host below its parent starts a handler meanwhile. That
+		// parent can be the root container, which isn't on any event's path.
+		const unmarked = hydrationStarted && owner.startMarker === null && owner.kind !== 'root';
+		if (unmarked) for (const node of owner.parentNode.childNodes) retireEventHostTree(node);
+		unmountBlock(owner, unmarked);
+	} else if (UNMOUNT_LITE_ARM) releaseLiteArm(owner);
 }
 
 /** The deletions of a pending structure that is dropped, as an `applyOutgoing` target. */
@@ -762,7 +804,8 @@ export function queueRootUnmount(scope: Scope, exclusive: boolean, out?: any[]):
 	const end = block.endMarker;
 	let first: Node | null = null;
 	let last: Node | null = null;
-	if (start !== null && end !== null && start.parentNode !== null) {
+	// A new row's element can still be detached: its list's commit inserts it first.
+	if (start !== null && end !== null && (start.parentNode !== null || out !== undefined)) {
 		if (!exclusive) {
 			first = start;
 			last = end;
@@ -813,10 +856,15 @@ export function listNext(state: ForSlot, parentBlock: Block, at: number): SlotNe
 	const tx = ROOT_RENDER_TRANSACTION;
 	if (tx === null) return null;
 	if (state.next !== null && state.next.tx === tx) return slotNext(state);
-	// A hydrating list's end may still be to place (placeAtCommit): only then
-	// is it parentless, so an ordinary list update makes no extra call.
-	const parent = state.end.parentNode ?? markerParent(state.end)!;
-	if ((HOST_BODY && state.adopt !== null) || !usesFrontier(parentBlock, parent)) return null;
+	// A hydrating or upgraded list's end may still be to place (placeAtCommit,
+	// expectMarker): only then is it parentless, so an ordinary list update
+	// makes no extra call.
+	const live = state.end.parentNode;
+	const parent = live ?? markerParent(state.end)!;
+	if (HOST_BODY && state.adopt !== null) return null;
+	// An upgraded list has no place before the commit, even in a host that this
+	// render created. One without a place while hydrating adopts server rows.
+	if (!usesFrontier(parentBlock, parent) && (live !== null || hydrating)) return null;
 	if (tx.portalFrontiers !== null) tx.portalFrontiers.delete(parent);
 	const owner = !parentBlock.block
 		? (parentBlock as unknown as LiteBlockImpl).ownerBlock
@@ -1059,8 +1107,20 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 		// The initial chain is empty even though its DOM is already owned: server
 		// nodes or raw hosts being upgraded to Blocks. A failed adoption discards
 		// fresh scopes, not those hosts, while restoring the original range.
+		const adopt = HOST_BODY ? state.adopt : null;
 		journalUndo(() => {
 			seen.delete(state);
+			if (adopt === null) return;
+			// An upgrade whose first rows suspended in an earlier render is the
+			// slot's list already. It has to be the one still to fill again: no rows,
+			// the old nodes to adopt, and an end that no commit is going to place.
+			discardMarker(state.end);
+			for (let b = state.head; b !== null; b = b.nextSibling) unmountBlock(b, false);
+			state.items.clear();
+			state.head = state.tail = null;
+			state.size = 0;
+			state.inOrder = true;
+			state.adopt = adopt;
 		});
 		// No chain record restores indices here, so rows that already exist keep
 		// theirs individually before reconcileKeyed moves them.

@@ -95,7 +95,11 @@ import {
 	setText,
 	renderText,
 	setRenderText,
-	dangerouslySetInnerHTMLOwnsChild,
+	DANGER_HTML_ACTIVE,
+	DANGER_HTML_LEAVES,
+	dangerHtmlChildrenError,
+	leaveRawHtml,
+	unmountBeforeHTML,
 	HTML_NS,
 	isHostElementOfType,
 	deoptChildNamespace,
@@ -121,6 +125,7 @@ import {
 	warnMissingListKey,
 	getDeoptDesc,
 	prepareDeoptList,
+	queuePlainDeletion,
 	iterableChildArray,
 	itemRange,
 	descNeedsBlocks,
@@ -137,6 +142,7 @@ import {
 	usesFrontier,
 	placeAtCommit,
 	atCommit,
+	boundPassthroughSlot,
 	placeHydratedText,
 	queueRootDeletion,
 	setSlotBound,
@@ -683,7 +689,7 @@ export function childSlot(
 	) {
 		throw new Error(formatClientError(26, (domParent as Element).localName));
 	}
-	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
+	if (DANGER_HTML_EVER_ACTIVE && rawHtmlOwnsSlot(parentScope, slotKey, domParent, value)) return;
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
 	// React 19 treats Contexts and thenables as renderable Usable nodes. Resolve
@@ -791,13 +797,6 @@ export function childSlot(
 			rootShapeChanged = true;
 		}
 	}
-	if (
-		state === undefined &&
-		hydration !== null &&
-		!hydrationTransparent &&
-		parentBlock === hydration.rootBlock
-	)
-		ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 	// This call adopted the server's `<!--[-->…<!--]-->` pair as the slot's range,
 	// or is the first render of a slot lent its list item's or returning
 	// component's range.
@@ -834,6 +833,13 @@ export function childSlot(
 			slotKey === 0 &&
 			anchor === parentBlock.endMarker &&
 			bordersOutput(parentBlock);
+		if (
+			!returned &&
+			hydration !== null &&
+			!hydrationTransparent &&
+			parentBlock === hydration.rootBlock
+		)
+			ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 		if (hydrationTransparent) {
 			// The selected hydration container begins below this logical return
 			// slot. Keep its lifecycle/block, but leave the server cursor and ranges
@@ -941,6 +947,7 @@ export function childSlot(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
 		// A host's first component child (an only-child hole leaving text, say)
 		// builds off-document under a committed Block, as a replacement does. An
 		// upgraded host adopts the children it has instead.
@@ -1041,7 +1048,8 @@ export function childSlot(
 		state.end = end;
 	}
 
-	if (PORTAL_CHILD && PORTAL_CHILD(state, value, parentBlock, domParent, hydration)) return;
+	if (PORTAL_CHILD && PORTAL_CHILD(state, value, parentBlock, domParent, hydration, upgradeArmed))
+		return;
 
 	// Arrays, iterables, Fragment descriptors, and a lone explicitly-keyed
 	// element share one keyed-list regime. Keeping a keyed single child in this
@@ -1112,14 +1120,8 @@ export function childSlot(
 			let n: Node | null = getFirstChild(domParent);
 			while (n !== null) {
 				const next: Node | null = getNextSibling(n);
-				if (ROOT_RENDER_TRANSACTION !== null) {
-					const outgoing = n;
-					queueRootDeletion(
-						DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(outgoing, null) : null,
-						outgoing,
-						outgoing,
-					);
-				} else {
+				if (ROOT_RENDER_TRANSACTION !== null) queuePlainDeletion(n);
+				else {
 					if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(n, null);
 					domParent.removeChild(n);
 				}
@@ -1180,7 +1182,9 @@ export function childSlot(
 							pending.follows = true;
 						}
 						if (node !== null) {
-							const frag = slotFrontier(state, parentBlock, parent ?? domParent, anchor ?? null);
+							// A borrowed slot has all of its parent, and the anchor leaves with it.
+							const before = state.borrowed ? null : (anchor ?? null);
+							const frag = slotFrontier(state, parentBlock, parent ?? domParent, before);
 							frag.appendChild(node);
 						}
 					} else if (parent !== null) {
@@ -1410,7 +1414,9 @@ export function childSlot(
 			b.memoInChain = true;
 			b.deoptNode = el;
 			state.block = b;
-			DEOPT_UPGRADE = { block: b, children: getDeoptDesc(el)?.children };
+			// Raw HTML holds no children to adopt. It leaves as the body renders.
+			if (!DANGER_HTML_EVER_ACTIVE || (el as any)[DANGER_HTML_ACTIVE] !== true)
+				DEOPT_UPGRADE = { block: b, children: getDeoptDesc(el)?.children };
 			try {
 				renderBlock(b);
 			} finally {
@@ -1653,7 +1659,7 @@ export function textSlot(
 	ownEnd?: boolean,
 	compactable?: boolean,
 ): void {
-	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return;
+	if (DANGER_HTML_EVER_ACTIVE && rawHtmlOwnsSlot(parentScope, slotKey, domParent, value)) return;
 	const vt = typeof value;
 	if (vt === 'object' || vt === 'function') {
 		childSlot(parentScope, slotKey, domParent, value, anchor, ownEnd, undefined, compactable);
@@ -1691,6 +1697,38 @@ export function textSlot(
 	if (str === '') return;
 	if (ROOT_RENDER_TRANSACTION !== null) journalRootChildShape(state);
 	insertSlotText(state, parentScope.block, domParent, str);
+}
+
+/**
+ * Whether raw HTML owns a slot's host, which then renders no child. What the slot
+ * still holds from before unmounts.
+ */
+function rawHtmlOwnsSlot(
+	parentScope: Scope,
+	slotKey: number,
+	domParent: Node,
+	value: unknown,
+): boolean {
+	const host = domParent as any;
+	if (host[DANGER_HTML_ACTIVE] !== true) return false;
+	const state = parentScope.slots[slotKey] as ChildSlot | undefined;
+	if ((parentScope as Block).deoptNode === domParent) {
+		// A runtime host's own slot only renders once its raw HTML goes.
+		leaveRawHtml(host, state);
+		return false;
+	}
+	if (host[DANGER_HTML_LEAVES] === ROOT_RENDER_TRANSACTION) return false;
+	if (value != null) throw dangerHtmlChildrenError();
+	if (
+		state !== undefined &&
+		(state.block !== null ||
+			state.forSlot !== null ||
+			state.text !== null ||
+			state.hostNode !== null ||
+			state.portal !== null)
+	)
+		unmountBeforeHTML(host, () => childSlot(parentScope, slotKey, domParent, null));
+	return true;
 }
 
 // General path for a compiled renderable binding. The shared textHoleUpdate
@@ -1947,7 +1985,8 @@ export function childTextHole(
 	) {
 		throw new Error(formatClientError(26, (domParent as Element).localName));
 	}
-	if (DANGER_HTML_EVER_ACTIVE && dangerouslySetInnerHTMLOwnsChild(domParent, value)) return null;
+	if (DANGER_HTML_EVER_ACTIVE && rawHtmlOwnsSlot(parentScope, slotKey, domParent, value))
+		return null;
 	let vt = typeof value;
 	const state = parentScope.slots[slotKey] as ChildSlot | undefined;
 	// A <textarea>'s children are text (see textareaText); a `children` prop from

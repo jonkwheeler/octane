@@ -47,7 +47,7 @@ the same task as the event that caused it.
 
 | Contract | Options | Notes |
 | --- | --- | --- |
-| `read` | `name`, `input?`, `output`, `entities?`, `tags?`, `fresh = 0`, `keep = 300000`, `expire = Infinity`, `persist = true`, `cancel = false`, `version = ''` | Times are milliseconds; a `keep` of 2³¹ ms or more (such as `Infinity`) keeps the value for the session. `entities(output)` returns `Entity.from(...)` selections. If it returns none for an array, for example an empty one, the store calls it once with `[{}]` to learn which entity the list shows, and ignores an error it throws there. A list that is still empty after a load keeps its array if the reply is equal, so wait for `refreshing` or the promise, not for a new array. `tags` is a list, or `tags(input)` for each input. `cancel` aborts a load when its last fetching subscriber leaves and nothing else needs the result. |
+| `read` | `name`, `input?`, `output`, `entities?`, `tags?`, `fresh = 0`, `keep = 300000`, `expire = Infinity`, `persist = true`, `cancel = false`, `version = ''` | Times are milliseconds; a `keep` of 2³¹ ms or more (such as `Infinity`) keeps the value for the session. `entities(output)` returns `Entity.from(...)` selections. If it returns none for an array, for example an empty one, the store calls it once with `[{}]` to learn which entity the list shows, and ignores an error it throws there. Only your own writes find an empty list that way. `invalidate()` and a feed's `invalidates` find it if `entities` returns `Entity.from(rows)` for the whole list, or if `output` is `Entity.list`. A list that is still empty after a load keeps its array if the reply is equal, so wait for `refreshing` or the promise, not for a new array. `tags` is a list, or `tags(input)` for each input. `cancel` aborts a load when its last fetching subscriber leaves and nothing else needs the result. |
 | `write` | `name`, `input`, `output?`, one of `creates`/`patches`/`removes`, `draft?`, `serverId?`, `record?`, `form?`, `invalidates?`, `version = ''` | `draft(input, id)` defaults to the input plus the new ID. `record(output)` locates the saved record so views take it without reloading. `invalidates` is a list, or `invalidates(input)` from the validated input. |
 | `entity` | `name`, `schema`, `key = 'id'` | `id(value)` is `String(value[key])`. `one` and `list` are output schemas of one record and of a list, validated by `schema`: a read whose `output` is one of them selects the entity without `entities`, and a `creates` or `patches` write to the entity whose `output` is `one` takes its reply as the saved record without `record`. An output of `schema` itself selects nothing. |
 | `view` | `name`, `of`, `order`, `where?`, `with?`, `input?`, `limit = 20`, `max = 500`, plus the read options | A read whose input is `{ ...params, offset, limit }` and whose value is that window's rows. `view.view.where` and `view.view.compare` are exposed for handlers. `with: { name: [Entity, key] }` joins each row to the record its `key` points at. |
@@ -118,6 +118,8 @@ Neither renderer's `use` accepts a read handle.
   running in this tab or another tab cannot satisfy it. If a later refresh
   replaces the load, both calls wait for the replacement. A saved value can
   appear in the meantime. Check the snapshot for errors after the promise resolves.
+  If a feed keeps changing the read, or writes do during its first load, the
+  value can still be stale then, also after a `prefetch()`.
   Journal receipts are the exception. Tabs share one outcome for each write
   so they all settle it the same way.
 - `handle.subscribe(notify, { fetch: false })` observes the same entry while
@@ -144,9 +146,10 @@ Neither renderer's `use` accepts a read handle.
   The confirmed value stays available.
 - A write is sent once. A transport rejection after dispatch leaves it
   uncertain (`DataUncertainError`), with its edit shown, until
-  `settle(operationId, confirmed, value?)` names the outcome. A write known
-  never to have left the tab is rolled back instead, and rejects as a
-  `DataError`.
+  `settle(operationId, confirmed, value?)` names the outcome. Once a later
+  write to the same record is confirmed, the edit no longer shows, since the
+  server's record then counts. A write known never to have left the tab is
+  rolled back instead, and rejects as a `DataError`.
 - Only a reply for an entry's current attempt, in a store that has not been
   retired, changes confirmed state.
 - Writes to a record whose create is unconfirmed wait for it. They are refused
@@ -162,12 +165,20 @@ Neither renderer's `use` accepts a read handle.
 - A record is whole: a newer copy replaces an older one entirely, never field
   by field, and only when its load started later. `publish()` counts as a load
   that starts when you call it, so a list another tab asked for earlier does
-  not replace the published record. A read that returns part of a record's
-  fields must not select its entity.
+  not replace the published record. A `refresh()` in the same task drops the
+  published value, so await `publish()` first. A read that returns part of a
+  record's fields must not select its entity.
+- Without a feed, the store only knows a change from its own writes and loads.
+  If somebody changes a record while two reads that show it are loading, one of
+  them can keep the older copy until its next load.
 - A view's records are shared: one table per entity holds the newest confirmed
   copy of each record any view loaded, and every view of the entity is
   evaluated over it with outstanding edits applied. The store loads a margin
-  beyond the visible window.
+  beyond the visible window. If a feed or another load changed a record while
+  a write to it was out, only the server knows which came last. The views then
+  show the write's reply first, and reload once no edit is pending.
+  A record that was deleted while the write was out does not come back with
+  the reply. Its views reload at once, in case the write created it again.
 - A view's related records are shared records of their own entities. A row
   shows each with outstanding edits applied, and is the same object until its
   record or one of its related records changes. A change to a related record
@@ -606,6 +617,42 @@ function Book({ id }) {
 A store with `persist.journal` settles a journaled write's uncertain outcome
 by itself after a restart; within a session, deciding it is the app's.
 
+### Saving while somebody types
+
+A field that saves with every key should keep its own text, and only send the
+writes. `defaultValue`, as in the dialog above, does that too.
+
+```tsx
+function BookTitle({ book }) {
+	const store = useDataStore();
+	const [title, setTitle] = useState(book.title);
+	return (
+		<input
+			value={title}
+			onInput={(event) => {
+				const typed = event.currentTarget.value;
+				setTitle(typed);
+				void store.write(renameBook, { id: book.id, title: typed }).catch(() => {});
+			}}
+		/>
+	);
+}
+```
+
+With `value={book.title}` instead, the field shows what the store last heard,
+and the next key builds on that. A feed that is late brings back the text from a
+few keys ago, and every letter typed since is then lost. Somebody else's change
+to another field does the same if its event is older than your last write: the
+event has your text as it was then.
+
+The store shows such an event, because it can't tell it from somebody putting an
+old value back. If you wrote to the record within the last 5 seconds, and neither
+this event nor an earlier one has what you wrote last, the store loads the reads
+that show the record and all open lists of its type again a second later. That
+repairs them if the feed leaves out your own writes, but letters lost in the
+field stay lost. The older text can stay until the next load if the feed's events
+overtake each other, or if your last write puts back what the record had before.
+
 ### Write order and dependencies
 
 - Writes with an effect on the same record are sent one at a time, in the
@@ -671,6 +718,10 @@ active. A refresh then could miss an edit made before the source subscribes.
   computer's clock was set back. Values loaded or restored later stay, as do
   saved copies of reads this tab has not opened: the tab that received the
   changes marked those.
+- Send rows with the same fields as the reads have. If a row lacks a field that
+  a write's reply has, or has more fields in a nested object, the store can't
+  tell your own write from somebody else's change. A write whose event arrives
+  before its reply then reloads the views once.
 - Frames apply in order. Event IDs seen recently (256 per feed) apply once.
   An event received before a failed refresh can supply a stale value alongside
   the error, even if validation finishes later.
@@ -691,6 +742,10 @@ active. A refresh then could miss an edit made before the source subscribes.
   and replica clocks tie and the request ID cannot establish order, the replica
   uses its receipt order. Delayed validation at the owner can then make a
   buffered update appear newer than a reply or error.
+- A change that arrives during a load starts it over, up to 20 times or for 2
+  seconds. Then the next load finishes: the read shows its reply with the
+  changes since, marked stale. It loads again once the feed has been quiet for
+  250 ms, or after a second.
 - The store resumes from the last cursor, which a persistent store saves with
   the values it covers. On a gap frame, an event that fails validation, or a
   cursorless reconnect, every read in `covers` is marked stale. This also
@@ -713,7 +768,9 @@ active. A refresh then could miss an edit made before the source subscribes.
 - Only confirmed values are saved. Values saved under another output schema
   shape or `version` are discarded unread; values that fail validation on
   restore are discarded.
-- Reads and views normally restore first and fetch only if needed. Set
+- Reads and views normally restore first and fetch only if needed. If a change
+  makes the read out of date before storage answers, it fetches at once. The
+  saved value then shows, as stale, only if that request fails. Set
   `restore: 'concurrent'` on a read or view when it must start one live
   request immediately, even if storage is slow. A valid cached value can show
   while that request runs, but a late restore cannot replace its accepted live
@@ -721,13 +778,11 @@ active. A refresh then could miss an edit made before the source subscribes.
   fails, a valid cached value can still show alongside the error.
   `persist: false` disables restoration.
 - Stale marks survive restarts: each tag and entity keeps when it was last
-  marked. This needs one writer for the partition. Tabs that each have their own
-  store or owner save their marks and feed cursors as one record, and the last
-  save replaces the others, even if it only follows a feed event. A value one
-  tab marked stale and no tab has loaded since can then restore unmarked, until
-  its `fresh` runs out. A shared worker prevents this, see
-  [Cross-tab owner](#cross-tab-owner). Where SharedWorker is missing, as in
-  Chrome on Android, `sharedOwner` gives each tab an owner of its own.
+  marked. Tabs that each have their own store or owner, as with `sharedOwner` in
+  Chrome on Android, save their own marks, and the next start reads them all. A
+  tab that is already open doesn't hear of another one's marks. If it saves such
+  a value again, the value counts as up to date. Only a shared worker prevents
+  that, see [Cross-tab owner](#cross-tab-owner).
 - A changed value saves once `delay` (default 50 ms) passes with no other
   value changing, and never more than ten times `delay` after the first
   change, so a burst of replies or feed events is written once. Other changes,
