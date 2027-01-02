@@ -82,6 +82,8 @@ import {
 	CLIENT_CACHE_DRIVER,
 	setSliceState,
 	UNATTACHED_REFS,
+	CONTEXT_CATCH,
+	installContextCatch,
 } from './drivers.js';
 import {
 	ACTIVITY_SLOTS_USED,
@@ -410,7 +412,7 @@ export const ErrorBoundary: ComponentBody<{
 	}>
 >(
 	function ErrorBoundary(props, scope) {
-		if (!CATCH_ARM_ENABLED) enableCatchArm();
+		if (!CONTEXT_CATCH) installCatchArm();
 		const catchBody: ComponentBody<{ err: unknown; reset: () => void }> = (catchProps, s) => {
 			// A `fallback={@{ … }}` render body is a renderable, not a render prop.
 			const fb =
@@ -1216,7 +1218,7 @@ export function errorBlock(
 ): () => void {
 	// Wait for a queued parent self-update's replay, as tryBlock does.
 	if (CURRENT_BLOCK?.pending && !CURRENT_BLOCK.crossRenderUpdate) return noop;
-	if (!CATCH_ARM_ENABLED) enableCatchArm();
+	if (!CONTEXT_CATCH) installCatchArm();
 	installCapture();
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
@@ -1941,7 +1943,7 @@ function tryCatchBlockImpl(
 	hydrationInputsEqual?: (previous: any[], next: any[]) => boolean | 2,
 	preserveHydrationCapture?: 1 | 2 | InitialHydrationQueryCapture,
 ): () => void {
-	if (catchBody !== null && !CATCH_ARM_ENABLED) enableCatchArm();
+	if (catchBody !== null && !CONTEXT_CATCH) installCatchArm();
 	return tryBlockImpl(
 		parentScope,
 		slotKey,
@@ -4432,6 +4434,61 @@ export function handleRenderError(block: Block, err: any, mode = block.currentRe
 		}
 	}
 	throw err;
+}
+
+function installCatchArm(): void {
+	enableCatchArm();
+	installContextCatch(renderContextReader);
+}
+
+/**
+ * Render a reader of a changed context below `root`, a component that was skipped.
+ * The @catch between the two doesn't render now and can't catch anything, so its
+ * handler gets the error here, as after an update of the reader itself. Returns the
+ * content of the @try that took it.
+ */
+function renderContextReader(block: Block, root: Block): Block | null {
+	const mark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	try {
+		renderBlock(block);
+	} catch (error) {
+		if (TRANSITION_ROOT_DRIVER && mark >= 0) truncateSliceUnwind(mark, error);
+		return catchBelow(block, root, error);
+	}
+	// The rest of the reader renders in a later slice.
+	if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
+		wrapSliceBoundary(mark, null, null, null, (error) => {
+			catchBelow(block, root, error);
+		});
+	return null;
+}
+
+function catchBelow(
+	block: Block,
+	root: Block,
+	error: unknown,
+	mode = block.currentRenderMode,
+): Block {
+	const mark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	for (let b = block; b !== root; b = b.parentBlock!) {
+		if (ROOT_SUSPENSE && isSuspenseException(error)) break;
+		if (!b.rare?.tryHandler || b.rare.trySlot?.catchBody === null) continue;
+		try {
+			handleRenderError(block, error, mode);
+			// The rest of the fallback renders in a later slice. If it fails there, the next
+			// boundary takes that error.
+			if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
+				wrapSliceBoundary(mark, null, null, null, (next) => {
+					catchBelow(b.parentBlock!, root, next, mode);
+				});
+			return b;
+		} catch (next) {
+			// Its fallback failed: the next boundary takes that error.
+			error = next;
+			block = b.parentBlock!;
+		}
+	}
+	throw error;
 }
 
 /** A detached retry has no scheduler drain to report and dispose a failed root. */
