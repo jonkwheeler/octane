@@ -796,13 +796,6 @@ export function childSlot(
 			rootShapeChanged = true;
 		}
 	}
-	if (
-		state === undefined &&
-		hydration !== null &&
-		!hydrationTransparent &&
-		parentBlock === hydration.rootBlock
-	)
-		ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 	// This call adopted the server's `<!--[-->…<!--]-->` pair as the slot's range,
 	// or is the first render of a slot lent its list item's or returning
 	// component's range.
@@ -839,6 +832,13 @@ export function childSlot(
 			slotKey === 0 &&
 			anchor === parentBlock.endMarker &&
 			bordersOutput(parentBlock);
+		if (
+			!returned &&
+			hydration !== null &&
+			!hydrationTransparent &&
+			parentBlock === hydration.rootBlock
+		)
+			ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 		if (hydrationTransparent) {
 			// The selected hydration container begins below this logical return
 			// slot. Keep its lifecycle/block, but leave the server cursor and ranges
