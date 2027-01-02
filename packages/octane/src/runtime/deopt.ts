@@ -157,6 +157,8 @@ import {
 	usesFrontier,
 	placeAtCommit,
 	markerParent,
+	markerPending,
+	expectMarker,
 	discardMarker,
 	queueRootDeletion,
 	setSlotBound,
@@ -2594,23 +2596,24 @@ export function buildDeoptAdoptQueue(
 /**
  * A staged upgrade's list at its commit, over the host's adopted children: the
  * pairs of adopted rows wrap their nodes (`wraps`: each adopted row, then its
- * node if it needs the pair), and the list's pair goes around the rows. The new
- * rows have landed at the host's end (queueFrontier). Going forward moves them
- * in, so that the adopted rows before and after them stay where they are. What
- * stands between two adopted rows and belongs to neither, such as the server's
- * separators between texts, goes in front of the list, unless this commit
- * removes it anyway (`leaving`). The upgraded host's children slot (its slot 0)
- * must still show this list.
+ * node if it needs the pair), and the list's pair goes around the `rows` that
+ * the upgrade rendered. The new ones have landed at the host's end
+ * (queueFrontier). Going forward moves them in, so that the adopted rows before
+ * and after them stay where they are. What stands between two adopted rows and
+ * belongs to neither, such as the server's separators between texts, goes in
+ * front of the list, unless this commit removes it anyway (`leaving`). What a
+ * later pass of the same render changed follows in its own commit entries.
  */
 export function placeUpgradedList(args: any[]): void {
-	const [state, owner, host, wraps, leaving] = args as [
+	const [state, owner, host, wraps, leaving, rows] = args as [
 		ForSlot,
 		Block,
 		Node,
 		any[] | null,
 		Set<Node>,
+		Block[],
 	];
-	if (owner.disposed || (owner.slots[0] as ChildSlot | undefined)?.forSlot !== state) return;
+	if (owner.disposed || !markerPending(state.end)) return;
 	const starts = new Set<Node | null>();
 	if (wraps !== null)
 		for (let i = 0; i < wraps.length; i += 2) {
@@ -2629,9 +2632,9 @@ export function placeUpgradedList(args: any[]): void {
 	};
 	let at: Node | null = getFirstChild(host);
 	let row = rowFrom(at);
-	if (row === state.head?.startMarker) at = row;
+	if (row !== null && row === rows[0].startMarker) at = row;
 	host.insertBefore(state.start, at);
-	for (let block = state.head; block !== null; block = block.nextSibling) {
+	for (const block of rows) {
 		if (row !== block.startMarker) {
 			if (at !== block.startMarker) moveBlockBefore(block, at);
 			else at = getNextSibling(block.endMarker!);
@@ -2988,6 +2991,19 @@ export function renderPreparedChildList(
 	return;
 }
 
+/**
+ * Delete a plain node that an upgraded host has no more use for, at commit, and
+ * take its refs away. A render that suspends and starts again in the same
+ * transaction queues it a second time: its refs are gone once it has left.
+ */
+export function queuePlainDeletion(node: Node): void {
+	queueRootDeletion(
+		DEOPT_REF_DETACH ? () => node.parentNode && DEOPT_REF_DETACH!(node, null) : null,
+		node,
+		node,
+	);
+}
+
 function sweepAdoptedLeftovers(
 	state: ChildSlot,
 	forSlot: ForSlot,
@@ -3002,7 +3018,7 @@ function sweepAdoptedLeftovers(
 		if (n.parentNode !== null) {
 			leaving?.add(n);
 			if (ROOT_RENDER_TRANSACTION !== null) {
-				queueRootDeletion(DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(n, null) : null, n, n);
+				queuePlainDeletion(n);
 			} else {
 				if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(n, null);
 				n.parentNode!.removeChild(n);
@@ -3021,14 +3037,20 @@ function finishPreparedUpgrade(
 	wraps: any[] | null,
 ): void {
 	const leaving = new Set<Node>();
-	if (adoptByKey !== null && HOST_PLACE_UPGRADED)
+	if (adoptByKey !== null && HOST_PLACE_UPGRADED) {
+		const rows: Block[] = [];
+		for (let block = forSlot.head; block !== null; block = block.nextSibling) rows.push(block);
 		ROOT_RENDER_TRANSACTION!.ops.push(HOST_PLACE_UPGRADED, [
 			forSlot,
 			parentBlock,
 			domParent,
 			wraps,
 			leaving,
+			rows,
 		]);
+		// A later pass of this render can change the list before it has its place.
+		expectMarker(domParent, forSlot.end);
+	}
 	if (state.forSlot !== null && state.forSlot.adopt !== null)
 		sweepAdoptedLeftovers(state, forSlot, adoptByKey, leaving);
 }
