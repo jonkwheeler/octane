@@ -28,6 +28,7 @@ import {
 } from './inspection.js';
 import type { FeedStatus } from './inspect-store.js';
 import {
+	changeCopies,
 	confirmedRefresh,
 	DataRetiredError,
 	entryKey,
@@ -1015,12 +1016,8 @@ function applyChanges(
 				replace.set(source, value);
 				continue;
 			}
-			const at = source.findIndex((item) => entity.id(item) === id);
-			if (at < 0) continue;
-			const next = source.slice();
-			if (value === null) next.splice(at, 1);
-			else next[at] = value;
-			replace.set(source, next);
+			const next = changeCopies(source, entity, id, value === null ? null : () => value);
+			if (next !== source) replace.set(source, next);
 		}
 		if (replace.size === 0) return;
 		const edited = rewrite(base, replace);

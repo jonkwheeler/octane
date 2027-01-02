@@ -386,6 +386,8 @@ export interface StoreInternals {
 	operation(id: string): Operation | undefined;
 	/** The writes shown here that are not confirmed. */
 	outstanding(): Operation[];
+	/** Whether this read can show a created record that the server has yet to place. */
+	creating(key: string): boolean;
 	/** Reserve a distinct sequence for each incoming feed frame or peer write before validation. */
 	sequence(): number;
 	/** Note when a request the owner dated `at` started, by this tab's `frameTime()`. */
@@ -868,6 +870,26 @@ export function rewrite(value: unknown, replace: Map<unknown, unknown>): unknown
 		if (next !== item) (copy ??= array ? (value as unknown[]).slice() : { ...value })[key] = next;
 	}
 	return copy ?? value;
+}
+
+/**
+ * @internal Change every copy of a record in `rows`, or take them out if `change` is null: a list
+ * can show a record at several places. Returns `rows` itself if none is there.
+ */
+export function changeCopies(
+	rows: unknown[],
+	entity: Entity<any>,
+	id: string,
+	change: ((row: unknown) => unknown) | null,
+): unknown[] {
+	let next = rows;
+	for (let at = rows.length - 1; at >= 0; at--) {
+		if (entity.id(rows[at]) !== id) continue;
+		if (next === rows) next = rows.slice();
+		if (change) next[at] = change(rows[at]);
+		else next.splice(at, 1);
+	}
+	return next;
 }
 
 /**
@@ -2218,16 +2240,17 @@ export function createStore(
 				if (confirmedOnly && operation.status !== 'confirmed') continue;
 				const { effect } = operation.write;
 				if (effect?.entity.name !== entity.name || !shows(operation, entry)) continue;
-				const index = items.findIndex((item) => entity.id(item) === operation.entityId);
+				const { entityId } = operation;
 				if (effect.kind === 'patch') {
-					if (index < 0) continue;
-					items = items.slice();
-					items[index] = { ...(items[index] as object), ...(operation.input as object) };
+					items = changeCopies(items, entity, entityId, (item) => ({
+						...(item as object),
+						...(operation.input as object),
+					}));
 				} else if (effect.kind === 'remove') {
 					// A single selected item stays until the reload: the read's output has
 					// no shape for "absent", so removing it could not satisfy its schema.
-					if (index >= 0 && list) items = items.filter((_, at) => at !== index);
-				} else if (index < 0 && list) {
+					if (list) items = changeCopies(items, entity, entityId, null);
+				} else if (list && !items.some((item) => entity.id(item) === entityId)) {
 					items = [...items, operation.draft];
 				}
 			}
@@ -5697,6 +5720,15 @@ export function createStore(
 		lose,
 		operation: (id) => operations.find((item) => item.id === id),
 		outstanding: () => operations.filter(({ status }) => status !== 'confirmed'),
+		creating(key) {
+			const entry = entries.get(key);
+			return (
+				!!entry &&
+				editsOf(entry).some(
+					(operation) => operation.write.effect?.kind === 'create' && shows(operation, entry),
+				)
+			);
+		},
 		sequence: () => ++sequence,
 		requestStarted(at, start) {
 			requestStarts.set(at, start);

@@ -35,6 +35,8 @@ import {
 	createServer,
 	firstTodo,
 	holdOneReply,
+	removeTodo,
+	renameTodo,
 	setDone,
 	isTodo,
 	schema,
@@ -1491,6 +1493,91 @@ describe('feeds', () => {
 		await vi.waitFor(() => expect(page().map((todo) => todo.title)).toEqual(['Amber']));
 		expect(list()).toEqual([]);
 		expect(server.log.length).toBe(loads);
+	});
+
+	describe('a record that a list shows at several places', () => {
+		const part = read({
+			name: 'todos.part',
+			input: schema<{ at: number }>((value) => typeof value?.at === 'number'),
+			output: schema<{ todos: TodoItem[]; next: number | null }>((value) =>
+				value?.todos?.every(isTodo),
+			),
+			entities: (page) => Todo.from(page.todos),
+			fresh: Infinity,
+		});
+
+		/** A cursor list of `places`, such as `aba` and `c`, each page's todos by ID. Writes wait for `answer`. */
+		async function open(...places: string[]) {
+			const saved: Record<string, string> = { a: 'Amber', b: 'Birch', c: 'Clay' };
+			const todo = (id: string) => ({ id, title: saved[id]!, done: false });
+			const { promise: answered, resolve: answer } = Promise.withResolvers<void>();
+			const store = createDataStore({
+				transport: async ({ kind, name, input }: { kind: string; name: string; input: any }) => {
+					if (kind === 'read') {
+						const todos = [...places[input.at]!].filter((id) => id in saved).map(todo);
+						const next = input.at + 1 < places.length ? input.at + 1 : null;
+						return { ok: true, value: { todos, next } };
+					}
+					await answered;
+					if (name === removeTodo.name) delete saved[input.id];
+					else saved[input.id] = input.title;
+					return { ok: true, value: name === removeTodo.name ? undefined : todo(input.id) };
+				},
+			});
+			const list = pages(
+				store,
+				part,
+				{ at: 0 },
+				{
+					rows: (page) => page.todos,
+					next: ({ next }) => (next === null ? null : { at: next }),
+				},
+			);
+			await observed(list);
+			while (list.getSnapshot().more) await list.loadMore();
+			const titles = () => list.getSnapshot().value!.map(({ title }) => title);
+			return { store, titles, answer };
+		}
+
+		it.each([[['abac']], [['aba', 'c']], [['ab', 'ac']], [['aba', 'ca']]])(
+			'changes every copy of it, and keeps the other rows: %j',
+			async (places) => {
+				const ids = [...places.join('')];
+				const all = (title: string) =>
+					ids.map((id) => ({ a: title, b: 'Birch', c: 'Clay' })[id as 'a' | 'b' | 'c']);
+				const { store, titles, answer } = await open(...places);
+				expect(titles()).toEqual(all('Amber'));
+				// The feed can also send what the list shows already.
+				for (const title of ['Amber', 'Atoll']) {
+					receive(store, [{ put: Todo, value: { id: 'a', title, done: false } }]);
+					expect(titles()).toEqual(all(title));
+				}
+				const renamed = store.write(renameTodo, { id: 'a', title: 'Aspen' });
+				await vi.waitFor(() => expect(titles()).toEqual(all('Aspen')));
+				answer();
+				await renamed;
+				expect(titles()).toEqual(all('Aspen'));
+				receive(store, [{ remove: Todo, id: 'a' }]);
+				expect(titles()).toEqual(all('').filter(Boolean));
+			},
+		);
+
+		it('takes every copy of it out at once when I remove it', async () => {
+			const { store, titles, answer } = await open('aba', 'ca');
+			const removed = store.write(removeTodo, { id: 'a' });
+			await vi.waitFor(() => expect(titles()).toEqual(['Birch', 'Clay']));
+			answer();
+			await removed;
+			expect(titles()).toEqual(['Birch', 'Clay']);
+		});
+
+		it('still shows a created record once, after the pages loaded so far', async () => {
+			const { store, titles } = await open('aba', 'c');
+			void store.write(addTodo, { title: 'New' });
+			await vi.waitFor(() => expect(titles()).toContain('New'));
+			receive(store, [{ put: Todo, value: { id: 'a', title: 'Atoll', done: false } }]);
+			expect(titles()).toEqual(['Atoll', 'Birch', 'Atoll', 'Clay', 'New']);
+		});
 	});
 
 	it.each([1, 2])(
