@@ -166,6 +166,8 @@ import { forEachSubtreeChild } from './activity.js';
 import { queuedStyleScope } from './host-props.js';
 import { type ForSlot, lastBefore, removeRange } from './lists.js';
 import {
+	atCommit,
+	boundPassthroughSlot,
 	BAG_QUEUED,
 	BAG_SIZE,
 	BINDING_BAG_ARITY,
@@ -180,6 +182,7 @@ import {
 	usesFrontier,
 	queueSlotDeletion,
 	placeAtCommit,
+	markerPending,
 	queueRootDeletion,
 	setSlotBound,
 } from './commit.js';
@@ -1192,6 +1195,7 @@ export function componentSlotImpl(
 			};
 			parentScope.slots[slotKey] = state;
 			registerSlot(parentScope, state);
+			if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
 		}
 		const nextKey = key === undefined ? NO_KEY : '' + key;
 		const keyChanged = nextKey !== state.prevKey;
@@ -1435,13 +1439,17 @@ interface SingleRootContent {
  */
 function renderSuspendedRoot(parentBlock: Block, state: CompSlot, block: Block): void {
 	const ops = usesFrontier(block, block.parentNode) ? ROOT_RENDER_TRANSACTION!.ops : null;
-	if (
-		ops === null &&
-		TRANSITION_ROOT_DRIVER &&
-		SLICE_ACTIVE &&
-		deferSingleRootSlot(parentBlock, block.parentNode, state, block)
-	)
-		return;
+	if (ops === null) {
+		// If this render is dropped, the Block has no content again.
+		journalRootProperty(block, 'startMarker', block.startMarker);
+		journalRootProperty(block, 'endMarker', block.endMarker);
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			SLICE_ACTIVE &&
+			deferSingleRootSlot(parentBlock, block.parentNode, state, block)
+		)
+			return;
+	}
 	const root: SingleRootContent = { block, before: null };
 	if (ops === null) noteSingleRootPlace(root);
 	else ops.push(noteSingleRootPlace, root);
@@ -1983,8 +1991,9 @@ export function clearChildContent(state: ChildSlot): void {
 					retireRootBlock(item);
 				}
 				if (oldList.emptyBlock !== null) retireRootBlock(oldList.emptyBlock);
-				// Its rows of this render land with its own commit entry.
-				if (oldList.next?.tx === transaction)
+				// Its rows of this render land with its own commit entry, or with the
+				// upgrade of its host, which also puts its markers in.
+				if (oldList.next?.tx === transaction || markerPending(oldList.end))
 					queueRootDeletion(
 						oldList,
 						state.ownerHost !== null ? oldList.start : (from ?? null),
