@@ -4452,14 +4452,8 @@ function renderContextReader(block: Block, root: Block): Block | null {
 	try {
 		renderBlock(block);
 	} catch (error) {
-		// The fallback renders in one go, as after an update of the reader itself. If it
-		// failed in a later slice, an error that nobody saw would be reported too.
-		if (TRANSITION_ROOT_DRIVER && mark >= 0) TRANSITION_ROOT_DRIVER.inhibit(1);
-		try {
-			return catchBelow(block, root, error);
-		} finally {
-			if (TRANSITION_ROOT_DRIVER && mark >= 0) TRANSITION_ROOT_DRIVER.inhibit(-1);
-		}
+		if (TRANSITION_ROOT_DRIVER && mark >= 0) truncateSliceUnwind(mark, error);
+		return catchBelow(block, root, error);
 	}
 	// The rest of the reader renders in a later slice.
 	if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
@@ -4469,13 +4463,24 @@ function renderContextReader(block: Block, root: Block): Block | null {
 	return null;
 }
 
-function catchBelow(block: Block, root: Block, error: unknown): Block {
-	const mode = block.currentRenderMode;
+function catchBelow(
+	block: Block,
+	root: Block,
+	error: unknown,
+	mode = block.currentRenderMode,
+): Block {
+	const mark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
 	for (let b = block; b !== root; b = b.parentBlock!) {
 		if (ROOT_SUSPENSE && isSuspenseException(error)) break;
 		if (!b.rare?.tryHandler || b.rare.trySlot?.catchBody === null) continue;
 		try {
 			handleRenderError(block, error, mode);
+			// The rest of the fallback renders in a later slice. If it fails there, the next
+			// boundary takes that error.
+			if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
+				wrapSliceBoundary(mark, null, null, null, (next) => {
+					catchBelow(b.parentBlock!, root, next, mode);
+				});
 			return b;
 		} catch (next) {
 			// Its fallback failed: the next boundary takes that error.

@@ -213,6 +213,39 @@ export function App() { return <main><Provider><Side /></Provider><Clock /></mai
 		expect(reported).toEqual(['fallback of TypeError']);
 	});
 
+	it('tries the next boundary for each slow fallback that fails', async () => {
+		const reported: string[] = [];
+		const failing = '(error) => <p><Slow /><Failing error={error} /></p>';
+		const { api, step } = await open(
+			SIDE(
+				CAUGHT(`<Greeting />${CAUGHT(`<div>${CAUGHT('<Name />', failing)}</div>`, failing)}`) +
+					'<Greeting />',
+			),
+			{ onCaughtError: (error) => reported.push((error as Error).message) },
+		);
+		expect(await step(() => startTransition(() => api.setUser(null)))).toBe(
+			'<main><h1>shop</h1><section><i>failed</i><u>bye</u></section></main>',
+		);
+		expect(reported).toEqual(['fallback of Error']);
+	});
+
+	it('shows an update while a long fallback renders in a transition', async () => {
+		const { api, page } = await open(
+			`const Side = memo(function Side() { return <section>${CAUGHT('<Name />', `<p>${'<Slow />'.repeat(12)}<i>failed</i></p>`)}</section>; });
+function Clock() { const [time, setTime] = useState('tick'); return <button onClick={() => setTime('tock')}>{time}</button>; }
+export function App() { return <main><Clock /><Provider><Side /></Provider></main>; }`,
+		);
+		startTransition(() => api.setUser(null));
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		container!.querySelector('button')!.click();
+		await new Promise((resolve) => setTimeout(resolve));
+		expect(page()).toBe('<main><button>tock</button><section><b>Ada</b></section></main>');
+		await act(async () => {});
+		expect(page()).toBe(
+			'<main><button>tock</button><section><p><i>failed</i></p></section></main>',
+		);
+	});
+
 	it('gives the boundary an error of a later slice of a transition', async () => {
 		const { api, page, step } = await open(
 			SIDE(`<Greeting />${CAUGHT('<NameLater />')}<Greeting />`),
