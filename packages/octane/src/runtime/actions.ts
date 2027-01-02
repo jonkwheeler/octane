@@ -493,7 +493,8 @@ export function useActionState<S>(
 										slot,
 									);
 									registerHookCleanup(scope, () => {
-										if (slotRef.error) console.error(err);
+										// A newer one has a cleanup of its own.
+										if (slotRef.error === error) console.error(err);
 									});
 								}
 								finish();

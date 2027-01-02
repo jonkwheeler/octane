@@ -13,11 +13,14 @@ describe.each<ActionHook>(['useTransition', 'useActionState'])(
 		});
 		afterEach(() => log.mockRestore());
 
-		function mountPage(load: () => Promise<string>) {
+		function mountPage(
+			load: () => Promise<string>,
+			action: () => Promise<void> = () => Promise.reject(failure),
+		) {
 			let update!: () => void;
 			const page = mount(AskingCatch, {
 				hook,
-				action: () => Promise.reject(failure),
+				action,
 				load,
 				bind: (next) => (update = next),
 			});
@@ -67,6 +70,25 @@ describe.each<ActionHook>(['useTransition', 'useActionState'])(
 				expect(log).not.toHaveBeenCalled();
 				page.unmount();
 			});
+		});
+
+		it('is logged once if the page goes while a newer one waits', async () => {
+			const errors: Error[] = [];
+			let waits = false;
+			const { page, save } = mountPage(
+				() => (waits ? new Promise(() => {}) : answers['at once']()),
+				() => {
+					errors.push(new Error(`offline ${errors.length + 1}`));
+					return Promise.reject(errors.at(-1));
+				},
+			);
+			await save();
+			await vi.waitFor(() => expect(log.mock.calls).toEqual([[errors[0]]]));
+			await vi.waitFor(() => expect(page.container.textContent).toBe('save'));
+			waits = true;
+			await save();
+			page.unmount();
+			expect(log.mock.calls).toEqual([[errors[0]], [errors[1]]]);
 		});
 
 		it('shows after many updates while its data is due', async () => {
