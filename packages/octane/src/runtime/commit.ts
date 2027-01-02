@@ -1112,9 +1112,15 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 			seen.delete(state);
 			if (adopt === null) return;
 			// An upgrade whose first rows suspended in an earlier render is the
-			// slot's list already, so it has to go back to the one still to fill.
+			// slot's list already. It has to be the one still to fill again: no rows,
+			// the old nodes to adopt, and an end that no commit is going to place.
+			discardMarker(state.end);
+			for (let b = state.head; b !== null; b = b.nextSibling) unmountBlock(b, false);
+			state.items.clear();
+			state.head = state.tail = null;
+			state.size = 0;
+			state.inOrder = true;
 			state.adopt = adopt;
-			restoreForSlot(state, { empty: null }, []);
 		});
 		// No chain record restores indices here, so rows that already exist keep
 		// theirs individually before reconcileKeyed moves them.
@@ -1277,9 +1283,8 @@ function restoreForSlot(state: ForSlot, snapshot: any, chain: Block[] | null): v
 	// Those teardowns dispatch their cleanup errors immediately, and an error
 	// routed to the enclosing boundary flips it to @catch — disposing this
 	// slot's whole range out from under the restore. Same mid-render teardown
-	// invariant as renderReturnedValue's disposed check: stop here. The end of an
-	// upgrade's list has no parent before its first commit.
-	if (state.end.parentNode === null && !(HOST_BODY && state.adopt !== null)) return;
+	// invariant as renderReturnedValue's disposed check: stop here.
+	if (state.end.parentNode === null) return;
 	state.head = chain === null ? snapshot.head : (chain[0] ?? null);
 	state.tail = chain === null ? snapshot.tail : (chain[chain.length - 1] ?? null);
 	state.size = chain === null ? snapshot.size : chain.length;

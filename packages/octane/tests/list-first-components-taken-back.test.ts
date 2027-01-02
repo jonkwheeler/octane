@@ -14,7 +14,7 @@ import {
 import { loadCompiledFixtureSource } from './_server-fixture.js';
 
 interface Api {
-	setSaved: (saved: boolean) => void;
+	setSaved: (saved: boolean | 'neither') => void;
 	setOther: (other: boolean) => void;
 	rerender: () => void;
 	answer: (name: string) => void;
@@ -187,6 +187,31 @@ describe('the first components of a list, when a render of them is dropped', () 
 				expect(shown()).toBe(page(list, 'plain', 'other data'));
 				expect(api.log).toEqual(['mount', 'unmount']);
 			});
+		});
+	});
+
+	describe.each(Object.keys(forms))('%s', (form) => {
+		it.each([
+			['a text', `'no rows'`, 'no rows'],
+			['nothing', 'null', ''],
+			['an empty list', '[]', ''],
+			['one element', '<li>only</li>', '<li>only</li>'],
+		])('shows %s instead of the plain rows afterwards', async (_name, content, expected) => {
+			lists.neither = {
+				saved: `props.saved === 'neither' ? ${content} : [<li key="s"><Data /></li>]`,
+				plain: '[<li key="p">plain</li>, <li key="q">plain</li>]',
+			};
+			await start(form, 'neither');
+			delete lists.neither;
+			await goAndComeBack();
+			await urgent(() => api.setSaved('neither'));
+			expect(shown()).toBe(`<ul>${expected}</ul><i>none</i>`);
+			await answer('other');
+			expect(shown()).toBe(`<ul>${expected}</ul><i>other data</i>`);
+			await answer('saved');
+			await urgent(() => api.setSaved(true));
+			expect(shown()).toBe('<ul><li><b>saved data</b></li></ul><i>other data</i>');
+			expect(api.log).toEqual(['mount']);
 		});
 	});
 
