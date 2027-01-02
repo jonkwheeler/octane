@@ -4063,6 +4063,45 @@ describe('octane/data durable writes', () => {
 		expect(remote.log).toEqual([]);
 	});
 
+	it('marks a journaled write as passed where it is, once the lists are saved', async () => {
+		const inner = memoryStorage();
+		const commits: string[] = [];
+		const storage: PersistentStorage = {
+			...inner,
+			commit(partition, put, remove) {
+				const [journal] = listPartitions(inner);
+				const name = [undefined, partition].includes(journal) ? 'journal' : 'lists';
+				commits.push(`${name} +${put.length} -${remove.length}`);
+				return inner.commit(partition, put, remove);
+			},
+		};
+		const persisted = createPersistence(
+			cache(storage, 'ada'),
+			() => undefined,
+			() => true,
+		);
+		const entry = (id: string) => ({ id, name: setRead.name, raw: { id, read: true } });
+		for (const id of ['first', 'second', 'third']) await persisted.journal(entry(id));
+		const [first, , third] = await persisted.recover();
+		commits.length = 0;
+		// The second write is confirmed, and passes the first.
+		persisted.mark('list', {
+			read: { version: '1', expire: Infinity },
+			stored: { value: 1, savedAt: Date.now(), stale: false, span: null, tags: [] },
+		});
+		void persisted.journal({ ...entry('first'), passed: true });
+		persisted.unjournal('second');
+		await saved();
+		expect(commits).toEqual(['lists +1 -0', 'journal +1 -1']);
+		expect(await persisted.recover()).toEqual([{ ...first, passed: true }, third]);
+
+		persisted.unjournal('first');
+		void persisted.journal({ ...entry('first'), passed: true });
+		await saved();
+		expect(await persisted.recover()).toEqual([third]);
+		await persisted.dispose();
+	});
+
 	it('journals only the writes it lists', async () => {
 		const storage = memoryStorage();
 		const first = server(books());

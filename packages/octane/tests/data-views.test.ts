@@ -1222,6 +1222,79 @@ describe('octane/data views', () => {
 		expect(shown).toEqual(['Book 01', 'Mine']);
 	});
 
+	it.each(['before', 'after'])(
+		'shows a record that I removed and added again, although the removal loses its answer %s that is saved',
+		async (when) => {
+			const restore = write({
+				name: 'books.restore',
+				input: schema<BookRow>(isBook),
+				output: schema<BookRow>(isBook),
+				creates: Book,
+				draft: (input) => input,
+				serverId: (book) => book.id,
+				record: (book) => book,
+			});
+			const server = libraryServer(2);
+			const answer = Promise.withResolvers<never>();
+			const store = createDataStore({
+				transport: async (request, signal) => {
+					if (request.kind === 'read') return server.transport(request, signal);
+					if (request.name === remove.name) return answer.promise;
+					return { ok: true, value: request.input };
+				},
+			});
+			const list = store.read({ ...library, fresh: Infinity });
+			await ready(list);
+			const removal = store.write(remove, { id: 'b0' }).catch((error) => error);
+			expect(titles(list)).toEqual(['Book 01']);
+			const lose = () => {
+				answer.reject(new TypeError('Failed to fetch'));
+				return removal;
+			};
+			if (when === 'before') await lose();
+			await store.write(restore, { ...server.books.get('b0')! });
+			const { operationId } = await lose();
+			expect(titles(list)).toEqual(['Book 00', 'Book 01']);
+			store.settle(operationId, true);
+			expect(titles(list)).toEqual(['Book 00', 'Book 01']);
+		},
+	);
+
+	it.each(['before', 'after'])(
+		'keeps a record removed that I added just before, while another list loads that is served %s the removal',
+		async (when) => {
+			const server = libraryServer(2);
+			let held: Promise<void> | undefined;
+			const store = createDataStore({
+				transport: async (request, signal) => {
+					const wait = request.name === search.name ? held : undefined;
+					if (when === 'after') await wait;
+					// This server answers a write without the lists it changed.
+					const reply = await server.transport({ ...request, refresh: [] }, signal);
+					await wait;
+					return reply;
+				},
+			});
+			const list = store.read({ ...library, fresh: Infinity });
+			const found = store.read({ ...search, fresh: Infinity }, { q: 'Book' });
+			await Promise.all([ready(list), ready(found)]);
+			const answer = Promise.withResolvers<void>();
+			held = answer.promise;
+			const { id } = await store.write(add, { title: 'Book 02' });
+			held = undefined;
+			expect(titles(list)).toEqual(['Book 00', 'Book 01', 'Book 02']);
+			await store.write(remove, { id });
+			expect(titles(list)).toEqual(['Book 00', 'Book 01']);
+			answer.resolve();
+			// The removal makes the other list load once more.
+			const loads = () => server.log.filter((entry) => entry.startsWith(search.name));
+			await vi.waitFor(() => expect(loads()).toHaveLength(3));
+			await quiet();
+			expect(titles(found)).toEqual(['Book 01', 'Book 00']);
+			expect(titles(list)).toEqual(['Book 00', 'Book 01']);
+		},
+	);
+
 	it('keeps an edit on screen when an earlier write is settled with the row from before it', async () => {
 		const { server, store, shown, answer, handled } = await answering();
 		const lost = store.write(rename, { id: 'b1', title: 'Mine' }).catch((error) => error);

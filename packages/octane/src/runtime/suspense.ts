@@ -123,6 +123,7 @@ import {
 	endDetachedBoundaryRender,
 	type EffectEventCommitAction,
 	COMMITTING_OWNER,
+	drainPassivesBeforeRender,
 } from './engine.js';
 import {
 	type EffectDepsSnapshot,
@@ -142,6 +143,9 @@ import {
 	type TrackedThenable,
 	isSuspenseException,
 	resumeOnSettle,
+	USE_READS,
+	USE_WAITS,
+	resetUseCounts,
 	blockIsAncestor,
 	useBatchImpl,
 } from './use.js';
@@ -1049,13 +1053,16 @@ function clearPassthroughTry(state: TrySlot): void {
  * Place `block`, a new arm of a passthrough boundary. While hydrating, it
  * renders into the boundary's parent without markers of its own. Under a
  * committed parent, or as the fallback that replaces server content (`fresh`),
- * it builds off-document, and its commit appends it as the arm it replaces
- * leaves. It then has a pair of its own, so that it can leave again.
+ * it builds off-document, and its commit appends it to the nearest range around
+ * the boundary as the arm it replaces leaves. It then has a pair of its own, so
+ * that it can leave again, alone or with that range.
  */
 function placePassthroughArm(state: TrySlot | ErrorSlot, block: Block, fresh = false): void {
 	const { parentBlock, domParent } = state;
 	if (!(fresh ? ROOT_RENDER_TRANSACTION !== null : usesFrontier(parentBlock, domParent))) return;
-	const frag = queueFrontier(block, domParent, null);
+	let range: Block | null = parentBlock;
+	while (range !== null && range.endMarker?.parentNode !== domParent) range = range.parentBlock;
+	const frag = queueFrontier(block, domParent, range && range.endMarker);
 	block.parentNode = frag;
 	block.startMarker = frag.appendChild(document.createComment('passthrough'));
 	block.endMarker = frag.appendChild(document.createComment('/passthrough'));
@@ -1415,6 +1422,50 @@ const onlyLog =
 		if (late) logCaughtError(arm, error);
 	};
 
+/** What a boundary shows once its @catch no longer makes the root wait: always its newest error. */
+const WAITING_ERRORS = new WeakMap<TrySlot | ErrorSlot, () => void>();
+
+/** How much settled data use() has read in an attempt, or -1 if the attempt doesn't wait in a use(). */
+const readsOfAttempt = (readsBefore: number, waitsBefore: number): number =>
+	USE_WAITS === waitsBefore ? -1 : USE_READS - readsBefore;
+
+/** The root waits for the @catch of an error that comes only once. It shows when its data is there. */
+function showWaitingError<S extends TrySlot | ErrorSlot>(
+	state: S,
+	error: unknown,
+	switchToArm: (state: S, error: unknown, reportInline: boolean, mode: FailedMode) => void,
+	reads: number,
+): void {
+	const before = state.block;
+	let tries = 50;
+	const show = () => {
+		drainPassivesBeforeRender();
+		if (WAITING_ERRORS.get(state) !== show) return;
+		WAITING_ERRORS.delete(state);
+		if (state.block !== before || state.parentBlock.disposed) return;
+		const previous = reads;
+		const readsBefore = USE_READS;
+		const waitsBefore = USE_WAITS;
+		inBoundaryRender(state, () => {
+			switchToArm(state, error, false, 'urgent');
+			// Before the commit, whose effects can render something else.
+			reads = readsOfAttempt(readsBefore, waitsBefore);
+		});
+		// A promise that is thrown without use() may be new each time, so it gets only ten tries.
+		tries -= reads < 0 ? 5 : 1;
+		// If it waits in a use() again without more data, each try starts its request anew.
+		if (state.block === before && (reads < 0 || reads > previous) && tries > 0) wait();
+	};
+	const wait = () => {
+		const wakeable = state.parentBlock.idState.renderOwner?.wakeable;
+		if (!wakeable) return;
+		WAITING_ERRORS.set(state, show);
+		// A custom thenable can call back at once, and the commit may still be running.
+		resumeOnSettle(wakeable, () => queueMicrotask(show));
+	};
+	wait();
+}
+
 /**
  * Show an error of `state`'s body in its catch arm, and return that arm. A
  * cleanup of content the body deleted can throw after the boundary itself has
@@ -1451,10 +1502,17 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 			reportCaughtError(state.parentBlock, state.err);
 	}
 	const pending = COMMITTING_OWNER && state.next;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
 	switchToArm(state, error, false, mode);
 	const arm = state.block;
 	// The root waits for the new arm. The commit that is running still has to insert the one before.
-	if (ROOT_SUSPENSE && pending && arm === before) state.next = pending;
+	if (ROOT_SUSPENSE && arm === before) {
+		if (pending) state.next = pending;
+		// A failed render fails again with the next attempt. Every other error comes only once.
+		if (mode === undefined && before !== null)
+			showWaitingError(state, error, switchToArm, readsOfAttempt(readsBefore, waitsBefore));
+	}
 	// A cleanup runs only once, and a hidden arm may never show. If the root waits for the arm,
 	// it has put back what was there before. If another cleanup has failed in the meantime, its
 	// error has logged this one.
@@ -2453,6 +2511,8 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 	const b = createTryBody(state, bStart, bEnd, armParent);
 	state.block = b;
 	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
 	try {
 		if (hydration !== null)
 			ensureHydrationSuspense().renderTryBody(hydration, b, state.catchBody !== null);
@@ -2474,6 +2534,7 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 		if (isHostContextRequest(err) || isAdoptionControl(err)) throw err;
 		if (isSuspenseException(err)) {
 			if (state.propagateSuspense) throw err;
+			resetUseCounts(readsBefore, waitsBefore);
 			handleSuspense(state, err.thenable, b);
 		} else {
 			if (state.tryBlock) {
@@ -3185,9 +3246,9 @@ function commitResume(state: TrySlot): void {
  * not its render, writes the DOM, and a suspended retry touches none. One that
  * runs inside a render already joins that render's transaction.
  */
-export function inBoundaryRender<A extends unknown[]>(
-	state: TrySlot,
-	run: (state: TrySlot, ...args: A) => void,
+export function inBoundaryRender<S extends TrySlot | ErrorSlot, A extends unknown[]>(
+	state: S,
+	run: (state: S, ...args: A) => void,
 	...args: A
 ): void {
 	const frame = ROOT_RENDER_TRANSACTION === null ? beginDetachedBoundaryRender(state) : null;
@@ -3719,6 +3780,8 @@ function listenForResume(owner: ResumeOwner, thenable: TrackedThenable<any>): vo
 }
 
 function requestReset(state: TrySlot | ErrorSlot): void {
+	// The @catch may still wait for data. Its message must not show after the reset.
+	if (ROOT_SUSPENSE) WAITING_ERRORS.delete(state);
 	if (state.parentBlock.disposed || state.branch > 0) return;
 	// The content waits behind the @catch. It can have a new request by now.
 	if (state.branch < 0) return scheduleRender(state.parentBlock);
