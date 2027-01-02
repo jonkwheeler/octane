@@ -1,31 +1,42 @@
-// Focus and selection preservation flag. This module imports nothing, so a
-// bundler places it ahead of every reader and evaluates it before any module
-// that sets it, even across circular runtime imports.
+// Focus and selection preservation driver. This module has no runtime imports,
+// so a bundler places it ahead of every reader and evaluates it before any
+// module that installs the driver, even across circular runtime imports.
 //
 // Only capabilities that can move or reparent live DOM install it (keyed lists,
 // de-opt host reconciliation, portals, Suspense/@try/Hydrate, and
 // ViewTransition), via `/* @__PURE__ */ focusEntry(...)` at module load or
-// `installFocusPreservation()` before a ViewTransition flush. Activity only
+// `installFocusPreservation(...)` before a ViewTransition flush. Activity only
 // toggles display/text visibility in place and never moves live DOM.
-// A bundle with none of them never sets FOCUS_ENABLED, so production minifiers
-// fold the focus-capture and restoration guards in runtime/engine.ts and drop
-// the focus/selection helpers in runtime/commit.ts.
+// A bundle with none of them never references the focus/selection helpers in
+// runtime/commit.ts, so every bundler drops them, and production minifiers fold
+// the focus-capture and restoration guards in runtime/engine.ts.
 
-/** True when any loaded capability can move, reparent, or hide/reveal live DOM. */
-export let FOCUS_ENABLED = false;
+import type { FocusSelectionBatch } from './runtime/commit.js';
+
+export interface FocusDriver {
+	/** Record the focus and selection that the queued renders could disturb. */
+	capture(): FocusSelectionBatch;
+	/** Drain the queue, keeping the scroll positions of a focused node that moves. */
+	drain(snapshots: FocusSelectionBatch): { err: any } | null;
+	/** Put the recorded focus and selection back. */
+	restore(snapshots: FocusSelectionBatch): void;
+}
+
+/** Set when any loaded capability can move, reparent, or hide/reveal live DOM. */
+export let FOCUS_DRIVER: FocusDriver | null = null;
 
 /** Called before a flush that can move live DOM (e.g. startViewTransition). */
-export function installFocusPreservation(): void {
-	FOCUS_ENABLED = true;
+export function installFocusPreservation(create: () => FocusDriver): void {
+	FOCUS_DRIVER ??= create();
 }
 
 /**
  * Mark an exported runtime entry that can move, reparent, or hide/reveal live
  * DOM. Call behind `/* @__PURE__ *\/` at module scope: a bundle that keeps the
- * entry sets FOCUS_ENABLED as the module loads (before the first flush or
+ * entry installs the driver as the module loads (before the first flush or
  * hydration), and a bundle that drops the entry drops the call too.
  */
-export function focusEntry<T>(entry: T): T {
-	FOCUS_ENABLED = true;
+export function focusEntry<T>(entry: T, create: () => FocusDriver): T {
+	FOCUS_DRIVER ??= create();
 	return entry;
 }

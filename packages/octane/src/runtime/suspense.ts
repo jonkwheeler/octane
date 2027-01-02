@@ -124,6 +124,7 @@ import {
 	type EffectEventCommitAction,
 	COMMITTING_OWNER,
 	drainPassivesBeforeRender,
+	createFocusDriver,
 } from './engine.js';
 import {
 	type EffectDepsSnapshot,
@@ -261,7 +262,10 @@ export let PUBLISH_SUSPENSE_COMMIT: ((state: TrySlot) => void) | null = null;
 // compiler lowers directive/JSX children to a body, but JSX-form usage types
 // children as element values (`Octane.JSX.Element`), and the de-opt path
 // renders element descriptors directly.
-export const tryBlockImpl: typeof tryBlockCore = /* @__PURE__ */ focusEntry(tryBlockCore);
+export const tryBlockImpl: typeof tryBlockCore = /* @__PURE__ */ focusEntry(
+	tryBlockCore,
+	createFocusDriver,
+);
 
 export function enableHydrateSuspense(): void {
 	if (HYDRATE_SUSPENSE_DRIVER !== null) return;

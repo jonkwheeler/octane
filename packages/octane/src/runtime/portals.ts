@@ -32,6 +32,7 @@ import {
 	activeFragments,
 	registerPortalEventRange,
 	unregisterPortalEventRange,
+	createFocusDriver,
 } from './engine.js';
 import { blockIsAncestorOf } from './effects.js';
 import { createBlock, renderReturnedValue, unmountBlock, registerSlot } from './block.js';
@@ -807,8 +808,10 @@ function renderPortalStateCore(
 	return state;
 }
 
-const renderPortalStateImpl: typeof renderPortalStateCore =
-	/* @__PURE__ */ focusEntry(renderPortalStateCore);
+const renderPortalStateImpl: typeof renderPortalStateCore = /* @__PURE__ */ focusEntry(
+	renderPortalStateCore,
+	createFocusDriver,
+);
 
 // Tear a portal down: fire its body's cleanups, remove its DOM (incl. the owned
 // markers) from the target, and release the target's delegated listeners. Idempotent

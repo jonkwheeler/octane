@@ -430,7 +430,7 @@ import {
 } from './events.js';
 import { hasControlledSyncs } from './forms.js';
 import { ROOT_ROLLBACK, ROOT_SUSPENSE, installRootSuspense } from '../rollback-flag.js';
-import { FOCUS_ENABLED, installFocusPreservation } from '../focus-flag.js';
+import { FOCUS_DRIVER, type FocusDriver, installFocusPreservation } from '../focus-flag.js';
 
 // The consumer's bundler substitutes the whole Node environment expression below,
 // so the source guard must stay written out literally. Declared module-locally — never
@@ -1921,7 +1921,7 @@ export function ensureViewTransitionDriver(): ViewTransitionDriver {
 	if (VIEW_TRANSITION_DRIVER) return VIEW_TRANSITION_DRIVER;
 	// A held commit drops when its root is replaced or unmounted meanwhile.
 	installRootSuspense();
-	installFocusPreservation();
+	installFocusPreservation(createFocusDriver);
 	const driver: ViewTransitionDriver = {
 		addType(type) {
 			if (VT_PENDING_TYPES.indexOf(type) === -1) VT_PENDING_TYPES.push(type);
@@ -3488,6 +3488,18 @@ function drainQueueWithFocus(snapshots: FocusSelectionBatch): { err: any } | nul
 	}
 }
 
+/**
+ * Builds the focus driver. Modules can call this as they load, possibly before
+ * runtime/commit.ts is evaluated, so its helpers are read only when called.
+ */
+export function createFocusDriver(): FocusDriver {
+	return {
+		capture: () => captureQueuedFocusSelection(),
+		drain: drainQueueWithFocus,
+		restore: (snapshots) => restoreQueuedFocusSelection(snapshots),
+	};
+}
+
 export function captureFocusedMovement(
 	parent: Node,
 	snapshots: Exclude<FocusSelectionBatch, null>,
@@ -3723,16 +3735,16 @@ function drainLayoutUpdates(pendingError: { err: any } | null): { err: any } | n
 		drainPassivesBeforeRender();
 		if (TRANSITION_ROOT_DRIVER && TRANSITION_ROOT_DRIVER.hasPaused())
 			TRANSITION_ROOT_DRIVER.preemptQueued(false);
-		const focused = FOCUS_ENABLED && QUEUE.length !== 0 ? captureQueuedFocusSelection() : null;
+		const focused = FOCUS_DRIVER && QUEUE.length !== 0 ? FOCUS_DRIVER.capture() : null;
 		const pausedTransitionTask = TRANSITION_ROOT_DRIVER ? TRANSITION_TASK_ACTIVE : false;
 		if (pausedTransitionTask) TRANSITION_TASK_ACTIVE = false;
 		let error: { err: any } | null;
 		try {
-			error = FOCUS_ENABLED ? drainQueueWithFocus(focused) : drainQueue();
+			error = FOCUS_DRIVER ? FOCUS_DRIVER.drain(focused) : drainQueue();
 		} finally {
 			if (pausedTransitionTask) TRANSITION_TASK_ACTIVE = true;
 		}
-		if (FOCUS_ENABLED && focused !== null) restoreQueuedFocusSelection(focused);
+		if (FOCUS_DRIVER && focused !== null) FOCUS_DRIVER.restore(focused);
 		if (error !== null && pendingError === null) pendingError = error;
 		commitEffects();
 	}
@@ -3784,10 +3796,10 @@ function flushWork(): void {
 			// drain as the new children's listener-attach effects — re-ordering them child-first
 			// and letting a child observe an event announcing its own mount.
 			if (QUEUE.length > 0) drainPassivesBeforeRender();
-			const focused = FOCUS_ENABLED && QUEUE.length !== 0 ? captureQueuedFocusSelection() : null;
-			let pendingError = FOCUS_ENABLED ? drainQueueWithFocus(focused) : drainQueue();
+			const focused = FOCUS_DRIVER && QUEUE.length !== 0 ? FOCUS_DRIVER.capture() : null;
+			let pendingError = FOCUS_DRIVER ? FOCUS_DRIVER.drain(focused) : drainQueue();
 			if (!TRANSITION_ROOT_DRIVER || !TRANSITION_ROOT_DRIVER.drainYielded) {
-				if (FOCUS_ENABLED && focused !== null) restoreQueuedFocusSelection(focused);
+				if (FOCUS_DRIVER && focused !== null) FOCUS_DRIVER.restore(focused);
 				commitEffects();
 				if (
 					!HOLDING_ROOT_COMMITS &&
@@ -4571,9 +4583,9 @@ export function flushSync<T>(fn?: (() => T) | null): T | void {
 				// Octane drains insertion + layout synchronously. Newly queued passive
 				// effects retain the documented post-paint policy in commitEffects.
 				if (QUEUE.length > 0) drainPassivesBeforeRender();
-				const focused = FOCUS_ENABLED && QUEUE.length !== 0 ? captureQueuedFocusSelection() : null;
-				pendingError = FOCUS_ENABLED ? drainQueueWithFocus(focused) : drainQueue();
-				if (FOCUS_ENABLED && focused !== null) restoreQueuedFocusSelection(focused);
+				const focused = FOCUS_DRIVER && QUEUE.length !== 0 ? FOCUS_DRIVER.capture() : null;
+				pendingError = FOCUS_DRIVER ? FOCUS_DRIVER.drain(focused) : drainQueue();
+				if (FOCUS_DRIVER && focused !== null) FOCUS_DRIVER.restore(focused);
 				commitEffects();
 				// A sync-committed effect (a LAYOUT effect calling setState) can schedule MORE
 				// renders. While `syncFlush` is set, scheduleRender pushes to QUEUE without arming a

@@ -60,6 +60,7 @@ import {
 	retireRootBlock,
 	renderingFocus,
 	captureFocusedMovement,
+	createFocusDriver,
 	retireEventHostTree,
 } from './engine.js';
 import { CONTEXT_DEPENDENCIES } from './context.js';
@@ -1164,8 +1165,10 @@ function reconcileDeoptHostImpl(
 	return el;
 }
 
-export const reconcileDeoptHost: typeof reconcileDeoptHostImpl =
-	/* @__PURE__ */ focusEntry(reconcileDeoptHostImpl);
+export const reconcileDeoptHost: typeof reconcileDeoptHostImpl = /* @__PURE__ */ focusEntry(
+	reconcileDeoptHostImpl,
+	createFocusDriver,
+);
 
 // Reconcile a host element's children in place, reusing existing child nodes: keyed
 // children match by `key`, unkeyed children match positionally (React-shape). Nodes

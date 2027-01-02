@@ -28,6 +28,7 @@ import {
 	isCreatedInRootRender,
 	renderingFocus,
 	captureFocusedMovement,
+	createFocusDriver,
 } from './engine.js';
 import {
 	SuspenseException,
@@ -606,7 +607,10 @@ function forBlockImpl<T>(
 	if (hydration !== null) ensureHydrationSlots().parkPast(hydration, state.end, parentScope);
 }
 
-export const forBlock: typeof forBlockImpl = /* @__PURE__ */ focusEntry(forBlockImpl);
+export const forBlock: typeof forBlockImpl = /* @__PURE__ */ focusEntry(
+	forBlockImpl,
+	createFocusDriver,
+);
 
 // A pure row skip bypasses the row's render, and with it the context work its
 // slots would do: a value hole can still mount a consumer, as an armed

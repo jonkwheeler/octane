@@ -3040,7 +3040,7 @@ export function run(container) {
 		expect(lateEventRetained.has('captureFocusSelection')).toBe(false);
 		expect(lateEventRetained.has('DISCRETE_EVENTS')).toBe(false);
 
-		// 3. Keyed @for reorder installs FOCUS_ENABLED and preserves input focus + selection.
+		// 3. Keyed @for reorder installs the focus driver and preserves input focus + selection.
 		const { retained: focusRetained, chunk: focusChunk } = await buildApp(
 			`import { createRoot, flushSync, useState } from 'octane';
 function List() @{

@@ -67,7 +67,7 @@ import {
 	stampSignalInstanceKey,
 	renderBlock,
 } from './signal-owners.js';
-import { journalRootProperty, isCreatedInRootRender } from './engine.js';
+import { journalRootProperty, isCreatedInRootRender, createFocusDriver } from './engine.js';
 import { type TrackedThenable, useThenable } from './use.js';
 import {
 	CONTEXT_CHILD,
@@ -414,7 +414,7 @@ export function mapSlot(
 	if (ownEnd === 1) ownEnd = true;
 	if (!KEYED_LISTS_USED) {
 		installKeyedReconciler();
-		installFocusPreservation();
+		installFocusPreservation(createFocusDriver);
 	}
 	if (!MAP_SLOTS_USED) enableMapSlots();
 	if (native === true) {
