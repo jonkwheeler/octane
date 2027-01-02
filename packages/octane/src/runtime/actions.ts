@@ -9,7 +9,15 @@ import { hydrating } from '../hydration-flag.js';
 import { EVENT_DISCRETE } from '../event-names.js';
 import { __profileSchedule } from '../profiling.js';
 import { formatClientError } from '../error-codes.client.generated.js';
-import type { QueuedCell, HookSlot, Block, Scope, TransitionActionBatch } from './types.js';
+import type {
+	QueuedCell,
+	HookSlot,
+	Block,
+	RootRenderOwner,
+	Scope,
+	TransitionActionBatch,
+	TrySlot,
+} from './types.js';
 import {
 	resolveSlot,
 	noop,
@@ -22,6 +30,7 @@ import {
 import {
 	VIEW_TRANSITION_DRIVER,
 	TRANSITION_DEPTH,
+	TRANSITION_HOLDERS,
 	ASYNC_TRANSITION_COUNT,
 	isTransitionUpdateContext,
 	scheduleRender,
@@ -40,9 +49,11 @@ import {
 	missingSlot,
 } from './hooks.js';
 import {
+	FLUSHED_TRANSITION_BATCHES,
 	transitionActionBatchForUpdate,
 	onTransitionBatchFinished,
 	reportTransitionError,
+	rootRequestBatch,
 	rootTransitionBatch,
 	startTransition,
 	type TransitionHookSlot,
@@ -338,24 +349,49 @@ function createFormHook(form: HTMLFormElement, scope: Scope, block: Block): Tran
 	return hook;
 }
 
+/** A transition of this root that hasn't shown yet, or null. */
+function findOpenBatch(owner: RootRenderOwner): TransitionActionBatch | null {
+	for (const queued of FLUSHED_TRANSITION_BATCHES) {
+		const batch = rootTransitionBatch(queued);
+		if (!batch.finished && batch.blocks.some((block) => block.idState.renderOwner === owner))
+			return batch;
+	}
+	for (const [holder, hold] of TRANSITION_HOLDERS ?? []) {
+		const root =
+			(holder as TrySlot).__kind === 'trySlotSlot'
+				? (holder as TrySlot).parentBlock.idState.renderOwner
+				: holder;
+		if (root !== owner || !hold.suspends) continue;
+		for (const held of hold.batches.keys()) {
+			const batch = rootTransitionBatch(held);
+			if (!batch.finished) return batch;
+		}
+	}
+	return rootRequestBatch(owner);
+}
+
 /**
- * The Action's own updates can take the form away, and its error then goes to the
- * console. The component throws before they run, so the error waits until they show.
+ * The Action's own updates, or another transition, can take the form away, and its error then goes
+ * to the console. The component throws before they render, so the error waits until they show.
  */
 export function holdFormError(
 	error: unknown,
 	batch: TransitionActionBatch,
 	hook: TransitionHookSlot | undefined,
 ): boolean {
-	batch = rootTransitionBatch(batch);
-	if (hook?.form === undefined || batch.finished || (!batch.blocks.length && !batch.signals))
-		return false;
+	if (hook?.form === undefined) return false;
+	const own = rootTransitionBatch(batch);
+	const waits =
+		!own.finished && (own.blocks.length || own.signals)
+			? own
+			: findOpenBatch(hook.block.idState.renderOwner!);
+	if (waits === null) return false;
 	const start = hook.starts;
-	onTransitionBatchFinished(batch, () =>
+	onTransitionBatchFinished(waits, () =>
 		// After the commit that this drain still has to make.
 		queueMicrotask(() => {
-			if (hook.starts === start) reportTransitionError(error, hook);
-			else console.error(error);
+			if (hook.starts !== start) console.error(error);
+			else if (!holdFormError(error, batch, hook)) reportTransitionError(error, hook);
 		}),
 	);
 	return true;
@@ -366,26 +402,30 @@ export function holdFormError(
  * part with the form, and then the error goes to the console once the form has left.
  */
 export function throwFormError(scope: Scope): void {
-	blockOfScope(scope).rare?.forms?.forEach((hook) => {
+	const block = blockOfScope(scope);
+	block.rare?.forms?.forEach((hook) => {
+		const failed = readTransitionError(hook);
 		// A returned form has no branch of its own (checkFormError).
-		if (
-			hook.stays === readTransitionError(hook) ||
-			(hook.scope === scope && !(hook.form as any)[DEOPT_DESC])
-		)
+		if (failed?.stays || (hook.scope === scope && !(hook.form as any)[DEOPT_DESC])) {
+			if (failed) failed.stays &&= block.currentRenderMode === 'urgent';
 			throwTransitionError(hook);
+		}
 	});
 }
 
 /**
  * The render that brings a form's error may not throw it: the form was returned, or the compiler
- * skipped its part (compilerMemoRegion). It then goes to the `@catch`, if the form stays.
+ * skipped its part (compilerMemoRegion). If the form stays, its Block then throws it. A transition
+ * does that once: if the `@catch` waits for data, the next page may replace the form before the
+ * second try.
  */
 export function checkFormError(hook: TransitionHookSlot): void {
 	const { block, form, error } = hook;
 	// After the commit.
 	queueMicrotask(() => {
 		if (!error || hook.error !== error || block.disposed) return;
-		if (form!.getRootNode() !== block.parentNode.getRootNode()) {
+		const tries = (error.tries ?? 0) + 1;
+		if (tries > 2 || form!.getRootNode() !== block.parentNode.getRootNode()) {
 			block.rare!.forms!.delete(hook);
 			(form as any).$$formHook = undefined;
 			hook.starts++;
@@ -394,11 +434,16 @@ export function checkFormError(hook: TransitionHookSlot): void {
 			return;
 		}
 		// Content that waits shows first. Its next page may replace the form.
-		const waiting = findSuspenseHiddenTry(block);
-		if (waiting !== null) deferHiddenRevealAction(waiting, () => checkFormError(hook));
+		const again = () => checkFormError(hook);
+		const hidden = findSuspenseHiddenTry(block);
+		const open = findOpenBatch(block.idState.renderOwner!);
+		if (hidden !== null) deferHiddenRevealAction(hidden, again);
+		else if (open !== null) onTransitionBatchFinished(open, again);
+		// A transition renders from the nearest `@try`, and the compiler skips the Block there too.
+		else if (error.stays) scheduleRender(block);
 		else {
-			hook.stays = error;
-			scheduleRender(block);
+			hook.error = undefined;
+			reportTransitionError(error.value, hook, tries);
 		}
 	});
 }

@@ -2702,11 +2702,18 @@ export const startStoreTransition = /* @__PURE__ */ signalPendingEntry((update: 
 	runTransition(update, undefined, true),
 );
 
+export interface TransitionError {
+	value: unknown;
+	/** How often the Block of its form was asked to throw it, and that it still has to (checkFormError). */
+	tries?: number | undefined;
+	stays?: boolean;
+}
+
 export interface TransitionHookSlot extends QueuedCell {
 	/** The error that the component throws (queueTransitionError). */
-	value: { value: unknown } | undefined;
+	value: TransitionError | undefined;
 	/** An error that hasn't shown yet. */
-	error: { value: unknown } | undefined;
+	error: TransitionError | undefined;
 	/** How often it has started. Only the newest Action's error shows. */
 	starts: number;
 	/** Its callback is running. */
@@ -2730,20 +2737,22 @@ export interface TransitionHookSlot extends QueuedCell {
 	profileSlot?: HookSlot;
 	/** The form whose Actions it starts (createFormHook). */
 	form?: HTMLFormElement;
-	/** The error of a form that stayed although no render threw it. The next one does. */
-	stays?: { value: unknown };
 	start: (fn: () => void | Promise<unknown>) => void;
 	publish: (pending: boolean) => void;
 }
 
-export function reportTransitionError(error: unknown, hook?: TransitionHookSlot): void {
+export function reportTransitionError(
+	error: unknown,
+	hook?: TransitionHookSlot,
+	tries?: number,
+): void {
 	if (TRANSITION_HOOK_DRIVER && hook !== undefined && !hook.block.disposed) {
 		// Hook-started Actions belong to their rendering owner. Re-enter its
 		// ordinary error path so boundary/root recovery and reporting happen at
 		// the same publication point as other render failures. A transition of
 		// its own, so other Actions that still run don't hold it back.
 		const batch = createTransitionActionBatch();
-		TRANSITION_HOOK_DRIVER.queueError(batch, hook, { value: error });
+		TRANSITION_HOOK_DRIVER.queueError(batch, hook, { value: error, tries, stays: !!tries });
 		if (SUBMIT_DISPATCH_DRIVER && hook.form)
 			onTransitionBatchFinished(batch, () => SUBMIT_DISPATCH_DRIVER!.checkError(hook));
 		TRANSITION_HOOK_DRIVER.add(batch, hook);
@@ -2761,7 +2770,7 @@ export function reportTransitionError(error: unknown, hook?: TransitionHookSlot)
 export function queueTransitionError(
 	batch: TransitionActionBatch,
 	hook: TransitionHookSlot,
-	error: { value: unknown } | undefined,
+	error: TransitionError | undefined,
 ): void {
 	if (hook.error !== undefined) console.error(hook.error.value);
 	hook.error = error;

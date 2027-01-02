@@ -315,6 +315,7 @@ import {
 	type queueTransitionBlock,
 	queueTransitionFall,
 	startTransition,
+	type TransitionError,
 	type TransitionHookSlot,
 	reportTransitionError,
 	type DeferredSlot,
@@ -6515,7 +6516,7 @@ export function createTransitionHook(
 }
 
 /** The error of the hook's newest Action, for this render. */
-export function readTransitionError(s: TransitionHookSlot): { value: unknown } | undefined {
+export function readTransitionError(s: TransitionHookSlot): TransitionError | undefined {
 	return s.queue === null ? s.value : foldHookQueue(s, null);
 }
 

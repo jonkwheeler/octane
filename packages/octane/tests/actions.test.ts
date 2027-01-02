@@ -1272,7 +1272,6 @@ describe('the error of a raw <form action={fn}>', () => {
 		return {
 			api,
 			el,
-			api,
 			reported,
 			logged,
 			render,
@@ -1311,16 +1310,27 @@ describe('the error of a raw <form action={fn}>', () => {
 		},
 	);
 
-	it('shows once the @catch has its data', async () => {
+	it.each(places)('shows once the @catch has its data (%s)', async (where) => {
 		const text = deferred<string>();
-		const page = mountForm(() => Promise.reject(new Error('offline')));
+		const page = mountForm(() => Promise.reject(new Error('offline')), where);
 		flushSync(() => page.api.wait(text.promise));
-		page.submit();
-		await settle();
+		await act(() => page.submit());
 		expect(page.el.textContent).toBe('save');
-		text.resolve(', try later');
-		await settle();
+		await act(() => text.resolve(', try later'));
 		expect(page.el.textContent).toBe('offline, try later');
+		page.unmount();
+	});
+
+	it.each(places)('goes to the console if the form leaves before that (%s)', async (where) => {
+		const text = deferred<string>();
+		const failure = new Error('offline');
+		const page = mountForm(() => Promise.reject(failure), where);
+		flushSync(() => page.api.wait(text.promise));
+		await act(() => page.submit());
+		await act(() => startTransition(() => page.api.leave()));
+		await act(() => text.resolve(', try later'));
+		expect(page.el.textContent).toBe('next page');
+		expect(page.logged.mock.calls).toEqual([[failure]]);
 		page.unmount();
 	});
 
@@ -1434,6 +1444,36 @@ describe('the error of a raw <form action={fn}>', () => {
 			expect(page.el.textContent).toBe('offline');
 			expect(page.reported).toEqual([failure]);
 			page.unmount();
+		});
+	});
+
+	// The transition started first, so the action has no part in it.
+	describe.each(['throws', 'rejects'])('while a transition still loads (%s)', (outcome) => {
+		it.each(['arm', 'returned', 'beside', 'in the component'] as const)('%s', async (place) => {
+			const next = deferred<string>();
+			const failure = new Error('offline');
+			const reported: unknown[] = [];
+			const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const el = document.body.appendChild(document.createElement('div'));
+			const root = createRoot(el, { onCaughtError: (error) => reported.push(error) });
+			const action = () => {
+				if (outcome === 'throws') throw failure;
+				return Promise.reject(failure);
+			};
+			const render = (text: Promise<string> | null) =>
+				root.render(PlainFormThenLoad, { place, next: text, action });
+			flushSync(() => render(null));
+			await act(() => startTransition(() => render(next.promise)));
+			await act(() => submit(el, 'form', el.querySelector('button')!));
+			expect(el.textContent).toBe('save');
+			await act(() => next.resolve('next page'));
+			const leaves = place === 'arm' || place === 'returned';
+			expect(el.textContent).toBe(leaves ? 'next page' : 'offline');
+			expect(reported).toEqual(leaves ? [] : [failure]);
+			expect(logged.mock.calls).toEqual(leaves ? [[failure]] : []);
+			root.unmount();
+			logged.mockRestore();
+			el.remove();
 		});
 	});
 
