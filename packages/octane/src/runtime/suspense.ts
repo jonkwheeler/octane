@@ -47,11 +47,12 @@ import type {
 	SlotNext,
 	ViewTransitionProps,
 	Phase,
+	RefAttach,
 	SuspenseRefEntry,
 	OffscreenCapture,
-	UncommittedRefAttaches,
 	TrySlot,
 	TryHandler,
+	FailedMode,
 	ActivitySlot,
 } from './types.js';
 import {
@@ -77,8 +78,12 @@ import {
 	ensureHydrationSuspense,
 	ensureHydrationSlots,
 	BAGS_STAGED,
+	HOST_PLACE_UPGRADED,
 	CLIENT_CACHE_DRIVER,
 	setSliceState,
+	UNATTACHED_REFS,
+	CONTEXT_CATCH,
+	installContextCatch,
 } from './drivers.js';
 import {
 	ACTIVITY_SLOTS_USED,
@@ -99,7 +104,7 @@ import {
 	takeNativeFreshArm,
 	renderBlock,
 } from './signal-owners.js';
-import { blockSubtreeDisposed } from './refs.js';
+import { blockSubtreeDisposed, markRefUnattached } from './refs.js';
 import { sliceUnwindLength, truncateSliceUnwind, wrapSliceBoundary } from './transitions.js';
 import {
 	VIEW_TRANSITION_DRIVER,
@@ -108,6 +113,7 @@ import {
 	type RootRenderFrame,
 	journalUndo,
 	journalRootProperty,
+	journalRootSlot,
 	rollbackRootRender,
 	tickTransitionCount,
 	actScopeDepth,
@@ -117,12 +123,16 @@ import {
 	commitEffects,
 	reportEffectError,
 	endDetachedBoundaryRender,
+	type EffectEventCommitAction,
+	COMMITTING_OWNER,
+	drainPassivesBeforeRender,
 } from './engine.js';
 import {
 	type EffectDepsSnapshot,
 	LAYOUT,
 	PASSIVE,
 	effectQueues,
+	pendingPassiveUnmounts,
 	discardSubtreeRefAttaches,
 	blockIsAncestorOf,
 } from './effects.js';
@@ -135,6 +145,9 @@ import {
 	type TrackedThenable,
 	isSuspenseException,
 	resumeOnSettle,
+	USE_READS,
+	USE_WAITS,
+	resetUseCounts,
 	blockIsAncestor,
 	useBatchImpl,
 } from './use.js';
@@ -184,7 +197,9 @@ import {
 } from './render.js';
 import {
 	keepInlineCaughtError,
+	rootErrorHandlersFor,
 	registeredEnqueueInlineCaughtError,
+	reportWithCommit,
 	noteRecoverableHydrationError,
 } from './roots.js';
 import { isAdoptionControl, markHydrationDiscard } from './hydration-presentation.js';
@@ -264,6 +279,29 @@ function suspenseEntry<T>(entry: T): T {
 	return rollbackEntry(entry);
 }
 
+/** Keeps failed content beside a @catch that waits. Apps without a @pending don't need it. */
+interface KeepFailedDriver {
+	keep: typeof keepFailedContent;
+	keeps: typeof keepsFailedContent;
+	tryBlock: typeof tryBlockImpl;
+}
+let KEEP_FAILED_DRIVER: KeepFailedDriver | null = null;
+
+/** For a boundary that can show a @pending. */
+export function enablePending(): void {
+	enableHydrateSuspense();
+	KEEP_FAILED_DRIVER ??= {
+		keep: keepFailedContent,
+		keeps: keepsFailedContent,
+		tryBlock: tryBlockImpl,
+	};
+}
+
+function pendingEntry<T>(entry: T): T {
+	enablePending();
+	return rollbackEntry(entry);
+}
+
 export const use: typeof useImpl = /* @__PURE__ */ suspenseEntry(((usable: any) =>
 	useImpl(usable)) as typeof useImpl);
 
@@ -277,7 +315,7 @@ export const useBatch: typeof useBatchImpl = /* @__PURE__ */ suspenseEntry(((
 ) => useBatchImpl(items, warm)) as typeof useBatchImpl);
 
 export const Suspense: ComponentBody<{ fallback?: unknown; children: unknown }> =
-	/* @__PURE__ */ suspenseEntry(
+	/* @__PURE__ */ pendingEntry(
 		/* @__PURE__ */ markComponentFlags<ComponentBody<{ fallback?: unknown; children: unknown }>>(
 			function Suspense(props, scope) {
 				const pendingBody: ComponentBody = (_p, s) => {
@@ -297,7 +335,7 @@ export const Suspense: ComponentBody<{ fallback?: unknown; children: unknown }> 
  * `childSlot`, `childrenTryBlock`, and descriptor/list machinery.
  */
 export const __Suspense: ComponentBody<{ fallback?: ComponentBody; children?: ComponentBody }> =
-	/* @__PURE__ */ suspenseEntry(
+	/* @__PURE__ */ pendingEntry(
 		/* @__PURE__ */ markComponentFlags<
 			ComponentBody<{ fallback?: ComponentBody; children?: ComponentBody }>
 		>(
@@ -374,7 +412,7 @@ export const ErrorBoundary: ComponentBody<{
 	}>
 >(
 	function ErrorBoundary(props, scope) {
-		if (!CATCH_ARM_ENABLED) enableCatchArm();
+		if (!CONTEXT_CATCH) installCatchArm();
 		const catchBody: ComponentBody<{ err: unknown; reset: () => void }> = (catchProps, s) => {
 			// A `fallback={@{ … }}` render body is a renderable, not a render prop.
 			const fb =
@@ -843,7 +881,7 @@ export function releaseHiddenText(text: Text, restore = true): void {
 	}
 }
 
-function unmountHiddenTry(state: TrySlot): void {
+function unmountHiddenTry(state: TrySlot, whole = false): void {
 	const hiddenTry = state.tryBlock!;
 	let suppressedRefs: SuspenseRefEntry[] | null = null;
 	if (state.detachedRefs !== null) {
@@ -853,7 +891,7 @@ function unmountHiddenTry(state: TrySlot): void {
 	}
 	showTryBlock(state);
 	withRefDetachSuppression(suppressedRefs, () => {
-		unmountBlock(hiddenTry, true);
+		unmountBlock(hiddenTry, true, whole);
 	});
 	state.tryBlock = null;
 }
@@ -867,12 +905,20 @@ export function teardownTrySlot(state: TrySlot, detachDom: boolean): void {
 	if (hydrationStarted) retireInitialSuspenseHydration(state);
 	cancelSuspenseRetry(state);
 	HIDDEN_REVEAL_ACTIONS?.delete(state);
-	if (state.block !== null) unmountBlock(state.block, detachDom);
+	if (state.block !== null) unmountBlock(state.block, detachDom, true);
 	discardOffscreenCapture(state.stagedCapture);
 	state.stagedCapture = null;
 	state.stagedEffectDeps = null;
 	state.pendingThenable = null;
-	if (state.tryBlock !== null && state.tryBlock !== state.block) unmountHiddenTry(state);
+	if (state.tryBlock !== null && state.tryBlock !== state.block) {
+		const from = pendingPassiveUnmounts.length;
+		unmountHiddenTry(state, true);
+		// This content failed, and leaves before its @catch shows. Nothing around it has failed,
+		// so an error of its effect cleanups is only reported. With no handler, it ends the root.
+		if (CATCH_ARM_ENABLED && state.branch === 0)
+			for (let i = from + 1; i < pendingPassiveUnmounts.length; i += 3)
+				pendingPassiveUnmounts[i] ??= onlyLog(state.parentBlock);
+	}
 	state.detachedRefs = null;
 	// Disposal releases the pending cue and the transition work it held as well
 	// as group membership. Removing only the member strands later transitions.
@@ -884,6 +930,7 @@ export function teardownTrySlot(state: TrySlot, detachDom: boolean): void {
 /** Catch-only JSX boundaries never preserve a hidden Suspense primary. */
 export interface ErrorSlot {
 	__kind: 'errorSlotSlot';
+	fail: TryHandler;
 	__flags: typeof SLOT_FLAG_TEARDOWN;
 	__teardown: typeof teardownErrorSlot;
 	start: Comment;
@@ -905,7 +952,7 @@ export interface ErrorSlot {
 }
 
 function teardownErrorSlot(state: ErrorSlot, detachDom: boolean): void {
-	if (state.block !== null) unmountBlock(state.block, detachDom);
+	if (state.block !== null) unmountBlock(state.block, detachDom, true);
 	state.block = null;
 	setTryBranch(state, -1);
 }
@@ -999,18 +1046,32 @@ export function setTryBranch(slot: TrySlot | ErrorSlot, next: -1 | 0 | 1 | 2): v
 function clearPassthroughTry(state: TrySlot): void {
 	const visible = state.block;
 	const persistent = state.tryBlock;
-	if (visible !== null) unmountBlock(visible);
-	if (persistent !== null && persistent !== visible) unmountBlock(persistent);
 	state.block = null;
 	state.tryBlock = null;
+	if (visible !== null) unmountBlock(visible);
+	if (persistent !== null && persistent !== visible) unmountBlock(persistent);
 }
 
 /**
- * A passthrough boundary's new arm, which renders into the boundary's parent
- * without markers of its own. Under a committed parent, or as the fallback that
- * replaces server content (`fresh`), it builds off-document, and its commit
- * appends it as the arm it replaces leaves.
+ * Place `block`, a new arm of a passthrough boundary. While hydrating, it
+ * renders into the boundary's parent without markers of its own. Under a
+ * committed parent, or as the fallback that replaces server content (`fresh`),
+ * it builds off-document, and its commit appends it to the nearest range around
+ * the boundary as the arm it replaces leaves. It then has a pair of its own, so
+ * that it can leave again, alone or with that range.
  */
+function placePassthroughArm(state: TrySlot | ErrorSlot, block: Block, fresh = false): void {
+	const { parentBlock, domParent } = state;
+	if (!(fresh ? ROOT_RENDER_TRANSACTION !== null : usesFrontier(parentBlock, domParent))) return;
+	let range: Block | null = parentBlock;
+	while (range !== null && range.endMarker?.parentNode !== domParent) range = range.parentBlock;
+	const frag = queueFrontier(block, domParent, range && range.endMarker);
+	block.parentNode = frag;
+	block.startMarker = frag.appendChild(document.createComment('passthrough'));
+	block.endMarker = frag.appendChild(document.createComment('/passthrough'));
+	noteFrontierMember(frag, block);
+}
+
 function passthroughArm(state: TrySlot, body: ComponentBody, props: any, fresh = false): Block {
 	const block = createBlock(
 		'control-flow',
@@ -1022,11 +1083,7 @@ function passthroughArm(state: TrySlot, body: ComponentBody, props: any, fresh =
 		props,
 		state.env,
 	);
-	if (fresh ? ROOT_RENDER_TRANSACTION !== null : usesFrontier(state.parentBlock, state.domParent)) {
-		const frag = queueFrontier(block, state.domParent, null);
-		block.parentNode = frag;
-		noteFrontierMember(frag, block);
-	}
+	placePassthroughArm(state, block, fresh);
 	return (state.block = block);
 }
 
@@ -1038,6 +1095,8 @@ function mountPassthroughCatch(
 ): void {
 	if (isAdoptionControl(error)) throw error;
 	clearPassthroughTry(state);
+	// A cleanup's error already shows the @catch.
+	if (state.block !== null) return;
 	state.pendingThenable = null;
 	setTryBranch(state, 0);
 	state.err = error;
@@ -1051,6 +1110,7 @@ function mountPassthroughCatch(
 		catchProps(error, state.reset, true),
 		hydration !== null,
 	);
+	blockRare(block).leaveHandler = state.fail;
 	try {
 		if (hydration !== null) hydration.suspend(() => renderBlock(block));
 		else renderBlock(block);
@@ -1059,11 +1119,28 @@ function mountPassthroughCatch(
 	}
 }
 
+/** The boundary's own @catch shows what its @pending throws. */
+function renderPassthroughPending(state: TrySlot, block: Block): void {
+	try {
+		renderBlock(block);
+	} catch (error) {
+		if (state.catchBody === null || isSuspenseException(error)) throw error;
+		mountPassthroughCatch(state, error, true);
+	}
+}
+
 function mountPassthroughPending(state: TrySlot, thenable: TrackedThenable<unknown>): void {
 	clearPassthroughTry(state);
+	if (state.block !== null) return;
 	setTryBranch(state, 2);
 	state.pendingThenable = thenable;
-	if (state.pendingBody !== null) renderBlock(passthroughArm(state, state.pendingBody, undefined));
+	if (state.pendingBody !== null) {
+		const block = passthroughArm(state, state.pendingBody, undefined);
+		if (state.catchBody !== null)
+			blockRare(block).leaveHandler = blockRare(block).tryHandler = state.fail;
+		renderPassthroughPending(state, block);
+		if (state.block !== block) return;
+	}
 	const retry = () => {
 		if (state.pendingThenable !== thenable || state.parentBlock.disposed) return;
 		state.pendingThenable = null;
@@ -1085,7 +1162,7 @@ function renderPassthroughTry(state: TrySlot): void {
 		if (state.block !== null && state.pendingBody !== null) {
 			state.block.body = state.pendingBody;
 			state.block.extra = state.env;
-			renderBlock(state.block);
+			renderPassthroughPending(state, state.block);
 		}
 		return;
 	}
@@ -1095,15 +1172,8 @@ function renderPassthroughTry(state: TrySlot): void {
 		block = state.tryBlock = passthroughArm(state, state.tryBody, undefined);
 		setTryBranch(state, 1);
 		const rare = blockRare(block);
-		rare.tryHandler = (error: unknown) => {
-			try {
-				mountPassthroughCatch(state, error);
-			} catch (propagated) {
-				const parent = findTryHandler(state.parentBlock);
-				if (parent !== null) parent(propagated);
-				else console.error(propagated);
-			}
-		};
+		// Suspense alone routes wakeables, but doesn't claim errors.
+		if (state.catchBody !== null) rare.tryHandler = state.fail;
 		if (!state.propagateSuspense) {
 			rare.suspenseHandler = (thenable: TrackedThenable<unknown>) => {
 				mountPassthroughPending(state, thenable);
@@ -1148,11 +1218,22 @@ export function errorBlock(
 ): () => void {
 	// Wait for a queued parent self-update's replay, as tryBlock does.
 	if (CURRENT_BLOCK?.pending && !CURRENT_BLOCK.crossRenderUpdate) return noop;
-	if (!CATCH_ARM_ENABLED) enableCatchArm();
+	if (!CONTEXT_CATCH) installCatchArm();
 	installCapture();
 	const parentBlock = parentScope.block;
 	const hydration = hydrating ? CURSOR : null;
 	let state = parentScope.slots[slotKey] as ErrorSlot | undefined;
+	if (KEEP_FAILED_DRIVER && (state as TrySlot | ErrorSlot | undefined)?.__kind === 'trySlotSlot')
+		return KEEP_FAILED_DRIVER.tryBlock(
+			parentScope,
+			slotKey,
+			domParent,
+			tryBody,
+			catchBody,
+			null,
+			anchor,
+			env,
+		);
 	// A boundary new under committed DOM builds in a frontier, as tryBlock's does.
 	if (
 		state === undefined &&
@@ -1199,6 +1280,7 @@ export function errorBlock(
 		let newState: ErrorSlot;
 		newState = {
 			__kind: 'errorSlotSlot',
+			fail: (error, mode, late) => catchBodyError(newState, error, switchErrorToCatch, mode, late),
 			__flags: SLOT_FLAG_TEARDOWN,
 			__teardown: teardownErrorSlot,
 			start,
@@ -1232,11 +1314,7 @@ export function errorBlock(
 	}
 
 	if (state.branch === 0) {
-		const caught = state.block!;
-		caught.body = state.catchBody;
-		caught.props = catchProps(state.err, state.reset, false);
-		caught.extra = state.env;
-		renderBlock(caught);
+		renderCatchArm(state);
 	} else if (state.branch === 1 && state.block !== null) {
 		const current = state.block;
 		current.body = state.tryBody;
@@ -1294,6 +1372,8 @@ export function errorBlock(
 /** Mount the boundary's try body, or its catch arm when the body throws. */
 function mountErrorBoundary(state: ErrorSlot, hydration: HydrationCapability | null): void {
 	if (state.block !== null) {
+		// If the content has to wait, the root puts the @catch back.
+		journalRootSlot(state);
 		const previous = state.block;
 		state.block = null;
 		unmountBlock(previous);
@@ -1331,8 +1411,9 @@ function mountErrorBoundary(state: ErrorSlot, hydration: HydrationCapability | n
 		state.env,
 	);
 	body.idState = state.idState;
+	if (hydrationStarted && state.passthrough) placePassthroughArm(state, body);
 	if (hydrationStarted && start === state.start) body.exclusiveMarkers = true;
-	blockRare(body).tryHandler = (error: unknown) => catchBodyError(state, error, switchErrorToCatch);
+	blockRare(body).tryHandler = state.fail;
 	state.block = body;
 	// A boundary the server left to the client renders there, catch arm included,
 	// so a body that throws takes its client-built DOM with it.
@@ -1341,21 +1422,135 @@ function mountErrorBoundary(state: ErrorSlot, hydration: HydrationCapability | n
 	else renderErrorBody(state, body, hydration);
 }
 
+/** The @catch arms whose error is in the console already. */
+const LOGGED_CATCHES = new WeakSet<Block>();
+
+/** Without an onCaughtError, the console gets what no @catch shows. */
+function logCaughtError(block: Block, error: unknown): void {
+	if (!(ROOT_ERROR_HANDLERS && rootErrorHandlersFor(block)?.onCaughtError)) console.error(error);
+}
+
+/** For the cleanups of content that no @catch stands for any more. */
+const onlyLog =
+	(arm: Block): TryHandler =>
+	(error, _mode, late) => {
+		if (late) logCaughtError(arm, error);
+	};
+
+/** What a boundary shows once its @catch no longer makes the root wait: always its newest error. */
+const WAITING_ERRORS = new WeakMap<TrySlot | ErrorSlot, () => void>();
+
+/** How much settled data use() has read in an attempt, or -1 if the attempt doesn't wait in a use(). */
+const readsOfAttempt = (readsBefore: number, waitsBefore: number): number =>
+	USE_WAITS === waitsBefore ? -1 : USE_READS - readsBefore;
+
+/** The root waits for the @catch of an error that comes only once. It shows when its data is there. */
+function showWaitingError<S extends TrySlot | ErrorSlot>(
+	state: S,
+	error: unknown,
+	switchToArm: (state: S, error: unknown, reportInline: boolean, mode: FailedMode) => void,
+	reads: number,
+): void {
+	const before = state.block;
+	let tries = 50;
+	const show = () => {
+		drainPassivesBeforeRender();
+		if (WAITING_ERRORS.get(state) !== show) return;
+		WAITING_ERRORS.delete(state);
+		if (state.block !== before || state.parentBlock.disposed) return;
+		const previous = reads;
+		const readsBefore = USE_READS;
+		const waitsBefore = USE_WAITS;
+		inBoundaryRender(state, () => {
+			switchToArm(state, error, false, 'urgent');
+			// Before the commit, whose effects can render something else.
+			reads = readsOfAttempt(readsBefore, waitsBefore);
+		});
+		// A promise that is thrown without use() may be new each time, so it gets only ten tries.
+		tries -= reads < 0 ? 5 : 1;
+		// If it waits in a use() again without more data, each try starts its request anew.
+		if (state.block === before && (reads < 0 || reads > previous) && tries > 0) wait();
+	};
+	const wait = () => {
+		const wakeable = state.parentBlock.idState.renderOwner?.wakeable;
+		if (!wakeable) return;
+		WAITING_ERRORS.set(state, show);
+		// A custom thenable can call back at once, and the commit may still be running.
+		resumeOnSettle(wakeable, () => queueMicrotask(show));
+	};
+	wait();
+}
+
 /**
  * Show an error of `state`'s body in its catch arm, and return that arm. A
  * cleanup of content the body deleted can throw after the boundary itself has
- * left with its surroundings. The next boundary out takes that error.
+ * left with its surroundings, or after its @catch has failed too. The next
+ * boundary out takes that error.
  */
 function catchBodyError<S extends TrySlot | ErrorSlot>(
 	state: S,
 	error: unknown,
-	switchToArm: (state: S, error: unknown) => void,
+	switchToArm: (state: S, error: unknown, reportInline: boolean, mode: FailedMode) => void,
+	mode: FailedMode,
+	late = false,
 ): ReturnType<TryHandler> {
-	const outer = state.parentBlock.disposed ? findTryHandler(state.parentBlock) : null;
-	if (outer !== null) return outer(error);
+	const left = state.parentBlock.disposed;
+	if (left || (state.branch === 0 && state.block === null)) {
+		const outer = findTryHandler(state.parentBlock);
+		if (outer !== null) return outer(error, mode, late);
+		// Nothing can show the error any more. Any other one gives a failed @catch a second try.
+		if (late) return false;
+		if (left) return;
+	}
 	if (ROOT_ERROR_HANDLERS) keepInlineCaughtError(state);
-	switchToArm(state, error);
-	return state.block;
+	const report = ROOT_ERROR_HANDLERS && mode ? reportWithCommit(state.parentBlock, error) : null;
+	const before = state.block;
+	const replaced = state.branch === 0 ? before : null;
+	// This error takes the place of the one that the arm shows.
+	if (late && replaced !== null && !LOGGED_CATCHES.has(replaced)) {
+		logCaughtError(replaced, state.err);
+		// The reveal of kept content reports this error, and no longer that one.
+		if (
+			SCHEDULED_VISIBILITY_DRIVER &&
+			(state as TrySlot).tryBlock &&
+			SCHEDULED_VISIBILITY_DRIVER.find(replaced, true) !== null
+		)
+			reportCaughtError(state.parentBlock, state.err);
+	}
+	const pending = COMMITTING_OWNER && state.next;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
+	switchToArm(state, error, false, mode);
+	const arm = state.block;
+	// The root waits for the new arm. The commit that is running still has to insert the one before.
+	if (ROOT_SUSPENSE && arm === before) {
+		if (pending) state.next = pending;
+		// A failed render fails again with the next attempt. Every other error comes only once.
+		if (mode === undefined && before !== null)
+			showWaitingError(state, error, switchToArm, readsOfAttempt(readsBefore, waitsBefore));
+	}
+	// A cleanup runs only once, and a hidden arm may never show. If the root waits for the arm,
+	// it has put back what was there before. If another cleanup has failed in the meantime, its
+	// error has logged this one.
+	if (
+		late &&
+		(arm === before ||
+			(state.err === error &&
+				(arm === null ||
+					(SCHEDULED_VISIBILITY_DRIVER && SCHEDULED_VISIBILITY_DRIVER.find(arm, true) !== null))))
+	) {
+		logCaughtError(state.parentBlock, error);
+		if (arm !== null) LOGGED_CATCHES.add(arm);
+	}
+	// An error of kept content is reported on the reveal. If the whole root waits instead,
+	// the content is back: branch is 1.
+	const shown =
+		CATCH_ARM_ENABLED && KEEP_FAILED_DRIVER && state.branch === 0 && (state as TrySlot).tryBlock
+			? null
+			: arm;
+	if (report === null) return shown;
+	report(shown);
+	return null;
 }
 
 // `unwindMark`: where the slice queue stood when the body began rendering. Its
@@ -1405,11 +1600,17 @@ function renderErrorBody(
 	}
 }
 
-function switchErrorToCatch(state: ErrorSlot, error: any, reportInline = false): void {
+function switchErrorToCatch(
+	state: ErrorSlot,
+	error: any,
+	reportInline = false,
+	mode?: FailedMode,
+): void {
 	if (isAdoptionControl(error)) throw error;
 	const frame = beginDetachedBoundaryRender(state);
 	try {
-		switchErrorToCatchInner(state, error, reportInline);
+		if (!KEEP_FAILED_DRIVER || !KEEP_FAILED_DRIVER.keep(state, error, reportInline, mode))
+			switchErrorToCatchInner(state, error, reportInline);
 	} catch (failure) {
 		markContentLost(state, failure);
 		if (frame !== null) rollbackRootRender(frame.transaction);
@@ -1424,10 +1625,14 @@ function switchErrorToCatchInner(state: ErrorSlot, error: any, reportInline: boo
 	const previous = state.block;
 	if (previous !== null) {
 		state.block = null;
+		// A cleanup of the old @catch content can't replace the new one.
+		if (state.branch === 0) blockRare(previous).leaveHandler = onlyLog(previous);
 		const transaction = ROOT_RENDER_TRANSACTION;
 		if (transaction !== null && !transaction.aborted) dropBodyOps(transaction, previous);
 		// Hydrating, the body adopted server DOM, which its commit discards.
-		unmountBlock(previous, hydration === null);
+		if (SCHEDULED_VISIBILITY_DRIVER && SCHEDULED_VISIBILITY_DRIVER.unmountArm)
+			SCHEDULED_VISIBILITY_DRIVER.unmountArm(state, previous, hydration === null);
+		else unmountBlock(previous, hydration === null);
 		if (state.parentBlock.disposed || state.block !== null) return;
 	}
 	state.hasResolved = false;
@@ -1555,6 +1760,7 @@ function tryBlockCore(
 		let newState: TrySlot;
 		newState = {
 			__kind: 'trySlotSlot',
+			fail: (error, mode, late) => catchBodyError(newState, error, switchToCatch, mode, late),
 			__flags: SLOT_FLAG_TEARDOWN,
 			__teardown: teardownTrySlot,
 			start,
@@ -1683,10 +1889,7 @@ function tryBlockCore(
 		return s.reset;
 	} else if (CATCH_ARM_ENABLED && s.branch === 0) {
 		// Already showing catch — re-render with current err (props identity unchanged).
-		s.block!.body = s.catchBody!;
-		s.block!.props = catchProps(s.err, s.reset, false);
-		s.block!.extra = s.env;
-		renderBlock(s.block!);
+		renderCatchArm(s);
 	} else if (s.branch === 2 && s.tryBlock && !s.tryBlock.disposed && s.hiddenDom) {
 		if (
 			!supersedesInputs &&
@@ -1740,7 +1943,7 @@ function tryCatchBlockImpl(
 	hydrationInputsEqual?: (previous: any[], next: any[]) => boolean | 2,
 	preserveHydrationCapture?: 1 | 2 | InitialHydrationQueryCapture,
 ): () => void {
-	if (catchBody !== null && !CATCH_ARM_ENABLED) enableCatchArm();
+	if (catchBody !== null && !CONTEXT_CATCH) installCatchArm();
 	return tryBlockImpl(
 		parentScope,
 		slotKey,
@@ -1784,10 +1987,10 @@ function suspenseBlockImpl(
 }
 
 /** The compiler's @try entry with @catch; internal boundaries call tryBlockImpl. */
-export const tryBlock: typeof tryBlockImpl = /* @__PURE__ */ suspenseEntry(tryCatchBlockImpl);
+export const tryBlock: typeof tryBlockImpl = /* @__PURE__ */ pendingEntry(tryCatchBlockImpl);
 /** The compiler's pending-only @try/@pending entry: omits catch-arm machinery. */
 export const suspenseBlock: typeof suspenseBlockImpl =
-	/* @__PURE__ */ suspenseEntry(suspenseBlockImpl);
+	/* @__PURE__ */ pendingEntry(suspenseBlockImpl);
 
 function createTryBody(
 	state: TrySlot,
@@ -1810,7 +2013,7 @@ function createTryBody(
 	if (hydrationStarted && start === state.start) block.exclusiveMarkers = true;
 	const rare = blockRare(block);
 	rare.trySlot = state;
-	rare.tryHandler = (error: unknown) => catchBodyError(state, error, switchToCatch);
+	rare.tryHandler = state.fail;
 	if (!state.propagateSuspense) {
 		rare.suspenseHandler = (thenable: TrackedThenable<any>, sourceBlock: Block, mode) => {
 			handleSuspense(state, thenable, sourceBlock, -1, mode);
@@ -2291,6 +2494,8 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 	state.stagedCapture = null;
 	state.stagedEffectDeps = null;
 	state.detachedRefs = null;
+	// If a render that waits is dropped, what shows now comes back.
+	if (state.block !== null) journalRootSlot(state);
 	// Fresh start. If there's leftover state from a prior cycle (e.g. after
 	// catch reset), clear it first. Compare `block` against the tryBlock we are
 	// about to unmount so a visible try body isn't sent through unmountBlock a
@@ -2323,6 +2528,8 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 	const b = createTryBody(state, bStart, bEnd, armParent);
 	state.block = b;
 	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	const readsBefore = USE_READS;
+	const waitsBefore = USE_WAITS;
 	try {
 		if (hydration !== null)
 			ensureHydrationSuspense().renderTryBody(hydration, b, state.catchBody !== null);
@@ -2344,6 +2551,7 @@ export function mountTry(state: TrySlot, claimsRetryOwners = false): void {
 		if (isHostContextRequest(err) || isAdoptionControl(err)) throw err;
 		if (isSuspenseException(err)) {
 			if (state.propagateSuspense) throw err;
+			resetUseCounts(readsBefore, waitsBefore);
 			handleSuspense(state, err.thenable, b);
 		} else {
 			if (state.tryBlock) {
@@ -2564,6 +2772,15 @@ export function releaseHeldTransition(state: TrySlot): void {
 	}
 }
 
+/** Whether an outer boundary shows its fallback, even while a retry renders its content. */
+function isBehindFallback(block: Block | null): boolean {
+	for (; block !== null; block = block.parentBlock) {
+		const slot = block.rare?.trySlot;
+		if (slot !== undefined && slot.tryBlock === block && slot.branch === 2) return true;
+	}
+	return false;
+}
+
 export function handleSuspense(
 	state: TrySlot,
 	thenable: TrackedThenable<any>,
@@ -2596,7 +2813,9 @@ export function handleSuspense(
 	//   - branch === 1: the try body (not @pending / @catch) is the visible arm.
 	//   - hiddenDom === null: that DOM is live and visible, not already hidden
 	//     behind a committed fallback.
-	// Both together guarantee the prior committed DOM is on screen and untouched.
+	//   - no outer boundary shows its fallback. A hold here would drop the retry
+	//     of that outer content, and the transition's update with it.
+	// Together they guarantee the prior committed DOM is on screen and untouched.
 	// For `use(thenable)` / `useSuspenseQuery` the suspend is thrown during the
 	// descendant's setup BEFORE it patches any of its own JSX (the body aborts
 	// before its childSlot/componentSlot commit), so no committed DOM was
@@ -2608,7 +2827,13 @@ export function handleSuspense(
 	// An urgent render supersedes the pending transition, even when it also
 	// suspends. The fallback must become visible and the old pending cue end.
 	const isTransition = mode === 'transition';
-	if (isTransition && state.hasResolved && state.branch === 1 && state.hiddenDom === null) {
+	if (
+		isTransition &&
+		state.hasResolved &&
+		state.branch === 1 &&
+		state.hiddenDom === null &&
+		!isBehindFallback(state.parentBlock)
+	) {
 		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 			__profileCount(ProfileCounter.BOUNDARY_HOLD);
 		// The body got part of the way through patching this boundary before the
@@ -2672,7 +2897,10 @@ export function handleSuspense(
 	// their state intact — React's committed-state-preserved-while-suspended
 	// contract. (The transition HOLD path keeps content visible and does NOT
 	// come here, so its effects correctly stay live.)
-	if (!isTransition) releaseHeldTransition(state);
+	// A hold from before the outer fallback showed ends here too: behind it, the
+	// boundary no longer keeps anything.
+	if (!isTransition || (state.transitionHeld && isBehindFallback(state.parentBlock)))
+		releaseHeldTransition(state);
 	hideTryContentAndMountPending(state, thenable);
 }
 
@@ -2785,49 +3013,7 @@ function hideTryContentAndMountPendingInner(
 		unmountBlock(previousArm);
 		if (state.parentBlock.disposed || state.block !== null || state.branch !== 2) return false;
 	}
-	if (state.tryBlock) {
-		const persistent = state.tryBlock;
-		// A ref mounted before the suspending sibling queued an attach but has not
-		// reached the commit phase. The fallback commit must discard that work;
-		// reveal will enumerate the primary's current manifests and attach them. The
-		// exact canceled pairs also tell the detach walk which current refs never
-		// committed, without retaining a witness for every callback ref in the app.
-		const uncommittedRefs = discardSubtreeRefAttaches(persistent);
-		// Inside a primary whose hide already detached it, nothing here is attached
-		// (React skips the disappear pass for an Offscreen hidden by an ancestor).
-		// Take the reveal sentinel with the hide itself, not the deferred action:
-		// an abandoned enclosing retry drops that action but keeps this primary
-		// hidden, and its reveal must still attach refs from current manifests.
-		if (state.detachedRefs === null && enclosingPrimaryDetachedRefs(state.parentBlock)) {
-			if (TRANSITION_JOURNAL && !ROOT_RENDER_ROLLBACK)
-				TRANSITION_JOURNAL.push(JOURNAL_PROP, state, 'detachedRefs', null);
-			state.detachedRefs = [];
-		}
-		invalidatePendingSuspenseEffects(persistent);
-		journalRootProperty(persistent, 'inactive', persistent.inactive);
-		persistent.inactive = true;
-		// The fallback's native reads must be accepted before an outgoing cleanup
-		// can write. Its sampled callbacks retain that accepted value; a cleanup
-		// write schedules the next transaction. The capture also drops this action
-		// if an enclosing render is abandoned before any lifecycle work runs.
-		const action = () => deactivateSuspensePrimary(state, persistent, uncommittedRefs);
-		if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
-			__profileQueueWork(action);
-		installEffectEventActions();
-		if (WIP_CAPTURE === null) effectEventCommitActions.push(action);
-		else {
-			// A later sibling can suspend after this nested fallback was selected.
-			// Its body's Effect Event rollback must not erase the hide that the
-			// enclosing capture still commits. An abandoned capture drops it instead.
-			(WIP_CAPTURE.renderCleanups ??= []).push((discarded) => {
-				if (!discarded) {
-					if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
-						__profileQueueWork(action);
-					effectEventCommitActions.push(action);
-				}
-			});
-		}
-	}
+	if (state.tryBlock) parkPrimary(state, state.tryBlock);
 	if (!mountPendingBody(state)) return false;
 	if (state.parentBlock.disposed || state.branch !== 2) return false;
 	if (!wasPending) recordSuspenseCommit(state);
@@ -2837,21 +3023,100 @@ function hideTryContentAndMountPendingInner(
 	return !state.parentBlock.disposed && state.branch === 2;
 }
 
-/** Whether an enclosing Suspense primary's committed hide owns this block's refs. */
-function enclosingPrimaryDetachedRefs(block: Block | null): boolean {
-	for (let p = block; p !== null; p = p.parentBlock) {
-		const slot = p.rare?.trySlot;
-		if (slot !== undefined && slot.tryBlock === p && slot.detachedRefs !== null) return true;
+/** Take the refs and layout effects of a hidden primary away with the commit that hides it. */
+function parkPrimary(state: TrySlot, persistent: Block): void {
+	// A ref mounted before the suspending sibling queued an attach but has not
+	// reached the commit phase. The fallback commit must discard that work;
+	// reveal will enumerate the primary's current manifests and attach them.
+	if (REF_ATTACH_DRIVER) discardSubtreeRefAttaches(persistent);
+	// Inside a primary whose hide already detached it, nothing here is attached
+	// (React skips the disappear pass for an Offscreen hidden by an ancestor).
+	// Take the reveal sentinel with the hide itself, not the deferred action:
+	// an abandoned enclosing retry drops that action but keeps this primary
+	// hidden, and its reveal must still attach refs from current manifests.
+	if (state.detachedRefs === null && enclosingPrimaryDetachedRefs(state.parentBlock)) {
+		if (TRANSITION_JOURNAL && !ROOT_RENDER_ROLLBACK)
+			TRANSITION_JOURNAL.push(JOURNAL_PROP, state, 'detachedRefs', null);
+		state.detachedRefs = [];
 	}
-	return false;
+	invalidatePendingSuspenseEffects(persistent);
+	journalRootProperty(persistent, 'inactive', persistent.inactive);
+	persistent.inactive = true;
+	// The fallback's native reads must be accepted before an outgoing cleanup
+	// can write. Its sampled callbacks retain that accepted value; a cleanup
+	// write schedules the next transaction. The capture also drops this action
+	// if an enclosing render is abandoned before any lifecycle work runs.
+	const action = () => {
+		deactivateSuspensePrimary(state, persistent);
+		if (CATCH_ARM_ENABLED && state.branch === 0) return revealCaughtTry(state);
+	};
+	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
+		__profileQueueWork(action);
+	installEffectEventActions();
+	if (WIP_CAPTURE === null) effectEventCommitActions.push(action);
+	else {
+		// A later sibling can suspend after this nested fallback was selected.
+		// Its body's Effect Event rollback must not erase the hide that the
+		// enclosing capture still commits. An abandoned capture drops it instead.
+		(WIP_CAPTURE.renderCleanups ??= []).push((discarded) => {
+			if (!discarded) {
+				if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
+					__profileQueueWork(action);
+				effectEventCommitActions.push(action);
+			}
+		});
+	}
 }
 
-function deactivateSuspensePrimary(
-	state: TrySlot,
-	persistent: Block,
-	uncommittedRefs: UncommittedRefAttaches,
-): void {
-	if (blockSubtreeDisposed(persistent) || state.tryBlock !== persistent || state.branch !== 2)
+/** The refs that the committed hide of an enclosing Suspense primary has detached, if there is one. */
+function enclosingPrimaryDetachedRefs(block: Block | null): SuspenseRefEntry[] | null {
+	for (let p = block; p !== null; p = p.parentBlock) {
+		const slot = p.rare?.trySlot;
+		if (slot !== undefined && slot.tryBlock === p && slot.detachedRefs !== null)
+			return slot.detachedRefs;
+	}
+	return null;
+}
+
+// The next two are for a @try that a @pending further out hides. Every app with a @try has the
+// code that needs them, so it goes through the visibility driver.
+
+/** Unmount an arm of it. That @pending has already detached the refs that it lists. */
+export function unmountHiddenArm(state: TrySlot | ErrorSlot, arm: Block, detachDom: boolean): void {
+	withRefDetachSuppression(enclosingPrimaryDetachedRefs(state.parentBlock), () =>
+		unmountBlock(arm, detachDom),
+	);
+}
+
+/** Hide its new @catch arm as well. That @pending attaches the refs when it shows again. */
+export function hideCatchArm(state: TrySlot | ErrorSlot, caught: Block): void {
+	const hiddenTry = findSuspenseHiddenTry(state.parentBlock);
+	if (hiddenTry !== null) {
+		const transaction = ROOT_RENDER_TRANSACTION;
+		if (transaction !== null && !transaction.aborted && !ROOT_RENDER_ROLLBACK)
+			transaction.ops.push(rehideTryBlock, hiddenTry);
+		else rehideTryBlock(hiddenTry);
+	}
+	const outerRefs = REF_ATTACH_DRIVER ? enclosingPrimaryDetachedRefs(state.parentBlock) : null;
+	if (outerRefs !== null) {
+		discardSubtreeRefAttaches(caught);
+		if (!caught.disposed) collectVisibleSubtreeRefs(caught, outerRefs);
+	}
+}
+
+/** Whether hidden content owns this ref. Showing that content attaches it. */
+export function holdHiddenRef(entry: RefAttach): boolean {
+	if (findSuspenseHiddenTry(entry.block) === null) return false;
+	markRefUnattached(entry);
+	return true;
+}
+
+function deactivateSuspensePrimary(state: TrySlot, persistent: Block): void {
+	if (
+		blockSubtreeDisposed(persistent) ||
+		state.tryBlock !== persistent ||
+		state.block === persistent
+	)
 		return;
 	const owner = state.parentBlock.idState.renderOwner;
 	const generation = owner?.generation;
@@ -2861,19 +3126,22 @@ function deactivateSuspensePrimary(
 	if (
 		blockSubtreeDisposed(persistent) ||
 		state.tryBlock !== persistent ||
-		state.branch !== 2 ||
+		state.block === persistent ||
 		owner?.generation !== generation
 	)
 		return;
 	if (state.detachedRefs === null) {
 		// Claim skipped hosted refs only when this hide commits. A speculative
 		// fallback can roll back and leave teardown responsible for those refs.
-		if (HOSTED_REF_DRIVER) HOSTED_REF_DRIVER.discardSubtree(persistent, uncommittedRefs);
+		if (HOSTED_REF_DRIVER) HOSTED_REF_DRIVER.discardSubtree(persistent);
 		state.detachedRefs = [];
 		// Nested hidden primaries already own their detach. Current visible arms
 		// and the canceled-attach index prevent double detaches or phantom refs.
-		if (REF_ATTACH_DRIVER)
-			detachRegisteredSubtreeRefs(persistent, state.detachedRefs, true, false, uncommittedRefs);
+		if (REF_ATTACH_DRIVER) {
+			// The writes of this commit can queue more attaches.
+			discardSubtreeRefAttaches(persistent);
+			detachRegisteredSubtreeRefs(persistent, state.detachedRefs, true, false);
+		}
 	}
 	if (
 		blockSubtreeDisposed(persistent) ||
@@ -2882,7 +3150,7 @@ function deactivateSuspensePrimary(
 	)
 		return;
 	// A ref callback may have synchronously rendered this hidden primary again.
-	if (REF_ATTACH_DRIVER) discardSubtreeRefAttaches(persistent, uncommittedRefs);
+	if (REF_ATTACH_DRIVER) discardSubtreeRefAttaches(persistent);
 }
 
 /** Mount the current @pending helper without changing the preserved try body. */
@@ -2902,6 +3170,7 @@ function mountPendingBody(state: TrySlot): boolean {
 		);
 		b.idState = state.idState;
 		blockRare(b).trySlot = state;
+		if (state.catchBody !== null) b.rare!.leaveHandler = b.rare!.tryHandler = state.fail;
 		state.block = b;
 		try {
 			renderBlock(b);
@@ -2911,7 +3180,7 @@ function mountPendingBody(state: TrySlot): boolean {
 				unmountBlock(state.block);
 				state.block = null;
 			}
-			switchToCatch(state, err);
+			switchToCatch(state, err, true);
 			return false;
 		}
 	}
@@ -2939,7 +3208,7 @@ export function refreshPendingBody(state: TrySlot): void {
 		if (forwardFallbackSuspension(pendingBlock, err)) return;
 		unmountBlock(pendingBlock);
 		state.block = null;
-		switchToCatch(state, err);
+		switchToCatch(state, err, true);
 	}
 }
 
@@ -2994,9 +3263,9 @@ function commitResume(state: TrySlot): void {
  * not its render, writes the DOM, and a suspended retry touches none. One that
  * runs inside a render already joins that render's transaction.
  */
-export function inBoundaryRender<A extends unknown[]>(
-	state: TrySlot,
-	run: (state: TrySlot, ...args: A) => void,
+export function inBoundaryRender<S extends TrySlot | ErrorSlot, A extends unknown[]>(
+	state: S,
+	run: (state: S, ...args: A) => void,
 	...args: A
 ): void {
 	const frame = ROOT_RENDER_TRANSACTION === null ? beginDetachedBoundaryRender(state) : null;
@@ -3280,15 +3549,25 @@ export function renderWithEffectReconnect(
  * therefore never authoritative. At reveal, enumerate the committed manifests
  * and attach exactly the refs in the subtree's current visible branches.
  */
-export function queueCurrentHiddenRefs(state: TrySlot): void {
-	if (!REF_ATTACH_DRIVER || state.detachedRefs === null || state.tryBlock === null) return;
+function queueCurrentHiddenRefs(state: TrySlot): void {
+	// Also if there are no refs yet: the content can have some when it's hidden again.
 	state.detachedRefs = null;
+	if (!REF_ATTACH_DRIVER || UNATTACHED_REFS === null || state.tryBlock === null) return;
 	const refs: SuspenseRefEntry[] = [];
 	collectVisibleSubtreeRefs(state.tryBlock, refs);
 	for (let i = 0; i < refs.length; i++) {
 		const entry = refs[i];
-		REF_ATTACH_DRIVER(entry.scope, entry.ref, entry.el);
+		if (UNATTACHED_REFS.get(entry.el) === entry.ref)
+			REF_ATTACH_DRIVER(entry.scope, entry.ref, entry.el);
 	}
+}
+
+/** A root render queues them after its writes, which can still change the ref of a spread. */
+export function queueHiddenRefs(state: TrySlot): void {
+	const transaction = ROOT_RENDER_TRANSACTION;
+	if (transaction !== null && !transaction.aborted)
+		transaction.ops.push(queueCurrentHiddenRefs, state);
+	else queueCurrentHiddenRefs(state);
 }
 
 /**
@@ -3518,8 +3797,16 @@ function listenForResume(owner: ResumeOwner, thenable: TrackedThenable<any>): vo
 }
 
 function requestReset(state: TrySlot | ErrorSlot): void {
-	// An error that hasn't shown yet can't be reset, as in React (catchInsideRetry).
-	if (state.parentBlock.disposed || state.branch !== 0 || (state as TrySlot).tryBlock) return;
+	// The @catch may still wait for data. Its message must not show after the reset.
+	if (ROOT_SUSPENSE) WAITING_ERRORS.delete(state);
+	if (state.parentBlock.disposed || state.branch > 0) return;
+	// The content waits behind the @catch. It can have a new request by now.
+	if (state.branch < 0) return scheduleRender(state.parentBlock);
+	if (KEEP_FAILED_DRIVER && (state as TrySlot).tryBlock) {
+		// The error hasn't shown yet, so the kept content only renders again, as in React.
+		HIDDEN_UPDATES++;
+		return scheduleRender(state.parentBlock);
+	}
 	if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 		__profileCount(ProfileCounter.BOUNDARY_RESET);
 	// React parity for catch reset(): don't synchronously re-run the try body.
@@ -3531,6 +3818,7 @@ function requestReset(state: TrySlot | ErrorSlot): void {
 	// then let the normal commit cycle decide what to render. The currently
 	// visible catch block stays mounted for one tick; mountTry's teardown
 	// (state.block != null branch) removes it on the next render.
+	const cause = state.err;
 	setTryBranch(state, -1);
 	state.err = null;
 	state.hasResolved = false;
@@ -3542,6 +3830,8 @@ function requestReset(state: TrySlot | ErrorSlot): void {
 	)
 		__profileSchedule(state.parentBlock, 'error-boundary-reset');
 	scheduleRender(state.parentBlock);
+	const rare = state.parentBlock.rare;
+	if (rare?.updateError) rare.updateError = { cause };
 }
 
 /** A suspending fallback belongs to the outer boundary, not its own catch arm. */
@@ -3571,10 +3861,20 @@ export function outermostHiddenTry(state: TrySlot): TrySlot | null {
 /** The error of `state` leaves its boundary without content that could throw it again. */
 function markContentLost(state: TrySlot | ErrorSlot, failure: unknown): void {
 	// A @catch that waits hasn't failed.
-	if (ROOT_SUSPENSE && isSuspenseException(failure)) return;
+	if (ROOT_SUSPENSE && (isSuspenseException(failure) || (state as TrySlot).tryBlock)) return;
 	let block: Block | null = state.parentBlock;
 	while (block !== null && block.rare?.tryHandler === undefined) block = block.parentBlock;
 	if (block !== null) block.rare!.contentLost = true;
+}
+
+/** An error that a render of `block` can't throw again. Its content would come back without it. */
+export function markContentSpent(block: Block | null): void {
+	for (; block !== null; block = block.parentBlock) {
+		const rare = block.rare;
+		if (!rare?.tryHandler) continue;
+		rare.contentLost = true;
+		if (rare.trySlot?.catchBody !== null) return;
+	}
 }
 
 let HIDDEN_UPDATES = 0;
@@ -3594,7 +3894,7 @@ export function countHiddenUpdate(source: Block): void {
 export function catchInsideRetry(state: TrySlot, error: unknown): boolean {
 	if (isHostContextRequest(error) || isAdoptionControl(error) || outermostHiddenTry(state) === null)
 		return false;
-	if (state.tryBlock!.rare!.contentLost) {
+	if ((CATCH_ARM_ENABLED && !KEEP_FAILED_DRIVER) || state.tryBlock!.rare!.contentLost) {
 		switchToCatch(state, error, true);
 		return true;
 	}
@@ -3604,27 +3904,141 @@ export function catchInsideRetry(state: TrySlot, error: unknown): boolean {
 	releaseHeldTransition(state);
 	// The outer boundary catches it at its own frame, as in switchToCatchInner.
 	if (!CATCH_ARM_ENABLED || state.catchBody === null) throw error;
-	const fallback = state.block;
-	state.block = null;
-	if (fallback !== null) unmountBlock(fallback);
-	if (state.parentBlock.disposed || state.block !== null) return true;
-	state.caughtAt = updateCount();
-	parkCaughtTry(state);
-	mountCatchArm(state, error, false);
+	return KEEP_FAILED_DRIVER!.keep(state, error, true);
+}
+
+/**
+ * Whether content that fails now stays beside its @catch (keepFailedContent). Then
+ * it still needs the writes its render has queued, since its slots count on them.
+ */
+export function failedContentStays(state: TrySlot | ErrorSlot): boolean {
+	return (
+		CATCH_ARM_ENABLED &&
+		KEEP_FAILED_DRIVER !== null &&
+		KEEP_FAILED_DRIVER.keeps(state, CURRENT_BLOCK?.currentRenderMode ?? 'urgent')
+	);
+}
+
+function keepsFailedContent(state: TrySlot | ErrorSlot, mode: FailedMode): boolean {
+	const content = state.__kind === 'trySlotSlot' ? state.tryBlock : state.block;
+	if (
+		mode === undefined ||
+		content === null ||
+		content.disposed ||
+		content.rare?.contentLost ||
+		state.catchBody === null ||
+		state.passthrough ||
+		(outermostHiddenTry(state as TrySlot) === null &&
+			(hydrating || FAILED_STEP || mode === 'transition'))
+	)
+		return false;
+	let outer: Block | null = state.parentBlock;
+	while (outer !== null && outer.rare?.suspenseHandler == null) outer = outer.parentBlock;
+	return outer !== null;
+}
+
+/**
+ * The @catch for an error of an ordinary update can wait for data. Then the boundary
+ * around it shows its @pending, and an update can still replace what failed. So the
+ * content stays beside the @catch until that shows. A transition rolls back instead.
+ */
+export function keepFailedContent(
+	state: TrySlot | ErrorSlot,
+	error: unknown,
+	reportInline: boolean,
+	mode: FailedMode = reportInline ? (CURRENT_BLOCK?.currentRenderMode ?? 'urgent') : undefined,
+): boolean {
+	if (!CATCH_ARM_ENABLED || !keepsFailedContent(state, mode)) return false;
+	const content = (state.__kind === 'trySlotSlot' ? state.tryBlock : state.block)!;
+	const slot = state.__kind === 'trySlotSlot' ? state : upgradeErrorSlot(state, content);
+	cancelSuspenseRetry(slot);
+	slot.pendingThenable = null;
+	releaseHeldTransition(slot);
+	const shown = slot.block;
+	slot.block = null;
+	if (shown !== null && shown !== content) {
+		// A cleanup of the old @catch content can't replace the new one.
+		if (slot.branch === 0) blockRare(shown).leaveHandler = onlyLog(shown);
+		unmountHiddenArm(slot, shown, true);
+	}
+	if (slot.parentBlock.disposed || slot.block !== null) return true;
+	slot.caughtAt = updateCount();
+	let waits = true;
+	try {
+		// If the content stays, the reveal reports the error (revealCaughtTry).
+		mountCatchArm(slot, error, false);
+		waits = outermostHiddenTry(slot) !== null;
+		// A cleanup of the content can fail and replace this @catch, so its error is taken first.
+		if (!waits && reportInline && ROOT_ERROR_HANDLERS) registeredEnqueueInlineCaughtError(slot);
+	} finally {
+		if (slot.tryBlock === content && slot.branch === 0 && !blockSubtreeDisposed(content)) {
+			if (waits) {
+				hideTryBlock(slot);
+				if (shown === content) parkPrimary(slot, content);
+				else parkCaughtTry(slot);
+			} else {
+				const transaction = ROOT_RENDER_TRANSACTION;
+				if (transaction !== null && !transaction.aborted) {
+					transaction.portalFrontiers = null;
+					dropBodyOps(transaction, content);
+				}
+				unmountHiddenTry(slot);
+				slot.hasResolved = false;
+			}
+		}
+	}
 	return true;
 }
 
-/** Remove that content and report the error on the reveal. A discarded render loses this action. */
+/** A catch-only boundary has nothing that hides or retries content. From here on it's a full one. */
+function upgradeErrorSlot(state: ErrorSlot, content: Block): TrySlot {
+	const slot: TrySlot = Object.assign(
+		state as unknown as TrySlot,
+		{
+			__kind: 'trySlotSlot',
+			fail: ((error, mode, late) =>
+				catchBodyError(slot, error, switchToCatch, mode, late)) satisfies TryHandler,
+			__teardown: teardownTrySlot,
+			tryBlock: content,
+			hiddenDom: null,
+			pendingBody: null,
+			propagateSuspense: true,
+			caughtAt: 0,
+			pendingThenable: null,
+			stagedCapture: null,
+			stagedEffectDeps: null,
+			transitionHeld: false,
+			transitionTimeoutId: null,
+		} as const,
+	);
+	const rare = blockRare(content);
+	const { tryHandler } = rare;
+	rare.trySlot = slot;
+	rare.tryHandler = slot.fail;
+	journalUndo(() => {
+		slot.tryBlock = null;
+		rare.trySlot = undefined;
+		rare.tryHandler = tryHandler;
+		slot.fail = tryHandler!;
+	});
+	return slot;
+}
+
+/** Wait for the reveal. A discarded render loses this action. */
 function parkCaughtTry(state: TrySlot): void {
 	const outer = outermostHiddenTry(state);
-	if (outer === null) return;
-	deferHiddenRevealAction(outer, () => {
-		if (state.branch !== 0 || state.tryBlock === null) return;
-		if (outermostHiddenTry(state) !== null) return parkCaughtTry(state);
-		if (state.retrySignalOwners !== undefined) clearSignalRetryOwners(state);
-		unmountHiddenTry(state);
-		return registeredEnqueueInlineCaughtError(state, true);
-	});
+	if (outer !== null) deferHiddenRevealAction(outer, () => revealCaughtTry(state));
+}
+
+/** Remove that content and report the error, once nothing hides the @catch any more. */
+function revealCaughtTry(state: TrySlot): ReturnType<EffectEventCommitAction> {
+	if (!CATCH_ARM_ENABLED || state.branch !== 0 || state.tryBlock === null) return;
+	if (outermostHiddenTry(state) !== null) return parkCaughtTry(state);
+	if (state.retrySignalOwners !== undefined) clearSignalRetryOwners(state);
+	// Before the content goes, as in keepFailedContent.
+	const report = registeredEnqueueInlineCaughtError(state, true);
+	unmountHiddenTry(state);
+	return report;
 }
 
 /** Go back from the @catch of catchInsideRetry to the content. */
@@ -3640,11 +4054,21 @@ function retryCaughtTry(state: TrySlot): void {
 	withRefDetachSuppression(refs, () => unmountBlock(caught));
 }
 
-export function switchToCatch(state: TrySlot, err: any, reportInline = false): void {
+export function switchToCatch(
+	state: TrySlot,
+	err: any,
+	reportInline = false,
+	mode?: FailedMode,
+): void {
 	if (isAdoptionControl(err)) throw err;
 	const frame = beginDetachedBoundaryRender(state);
 	try {
-		switchToCatchInner(state, err, reportInline);
+		if (
+			!CATCH_ARM_ENABLED ||
+			!KEEP_FAILED_DRIVER ||
+			!KEEP_FAILED_DRIVER.keep(state, err, reportInline, mode)
+		)
+			switchToCatchInner(state, err, reportInline);
 	} catch (failure) {
 		markContentLost(state, failure);
 		if (frame !== null) rollbackRootRender(frame.transaction);
@@ -3656,24 +4080,28 @@ export function switchToCatch(state: TrySlot, err: any, reportInline = false): v
 
 /**
  * Drop the commit work queued for a try body the catch arm replaces: its bags'
- * writes and its slots' structure, from any render of it in this transaction
- * (#2043). None of it may reach the page. Deletions stay (dropRootOps).
+ * writes, its slots' structure and the place of its upgraded lists, from any
+ * render of it in this transaction (#2043). None of it may reach the page.
+ * Deletions stay (dropRootOps).
  */
 function dropBodyOps(transaction: RootRenderTransaction, body: Block): void {
 	const ops = transaction.ops;
 	for (let i = 0; i < ops.length; i += 2) {
 		const target = ops[i + 1];
 		const slot = ops[i] === applySlotNext;
+		const bag = BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE;
 		const owner: Block | null | undefined = slot
 			? target.next?.owner
-			: BAGS_STAGED && ops[i] === commitQueuedBag && target.$ > BAG_SIZE
+			: bag
 				? target.next[target.$ & BAG_SIZE]?.block
-				: null;
+				: ops[i] === HOST_PLACE_UPGRADED
+					? target[1]
+					: null;
 		if (owner == null || !blockIsAncestor(body, owner)) continue;
 		ops[i] = slot ? applyOutgoing : noop;
 		ops[i + 1] = slot ? slotDeletions(target.next) : null;
 		if (slot) target.next = null;
-		else target.$ &= BAG_SIZE;
+		else if (bag) target.$ &= BAG_SIZE;
 	}
 }
 
@@ -3706,8 +4134,10 @@ function switchToCatchInner(state: TrySlot, err: any, reportInline: boolean): vo
 		transaction.portalFrontiers = null;
 		dropBodyOps(transaction, oldTry);
 	}
+	// A hidden @pending further out has already detached the refs that it lists.
+	const outerRefs = enclosingPrimaryDetachedRefs(state.parentBlock);
 	if (oldTry) {
-		let suppressedRefs: SuspenseRefEntry[] | null = null;
+		let suppressedRefs = outerRefs;
 		if (hadDetachedRefs) {
 			suppressedRefs = [];
 			collectVisibleSubtreeRefs(oldTry, suppressedRefs);
@@ -3731,7 +4161,9 @@ function switchToCatchInner(state: TrySlot, err: any, reportInline: boolean): vo
 	if (state.block && state.block !== oldTry) {
 		const visible = state.block;
 		state.block = null;
-		unmountBlock(visible, hydration === null);
+		// A cleanup of the old @catch content can't replace the new one.
+		if (state.branch === 0) blockRare(visible).leaveHandler = onlyLog(visible);
+		withRefDetachSuppression(outerRefs, () => unmountBlock(visible, hydration === null));
 		if (state.parentBlock.disposed || state.block !== null) return;
 	} else {
 		state.block = null;
@@ -3778,6 +4210,7 @@ let FALLBACK_FAILED = false;
 function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boolean): void {
 	// Read here, not passed in, so client-only bundles fold the hydration paths.
 	const hydration = hydrating ? CURSOR : null;
+	const again = state.branch === 0;
 	setTryBranch(state, 0);
 	state.err = error;
 	let armParent = state.domParent;
@@ -3809,6 +4242,8 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 		state.env,
 	);
 	caught.idState = state.idState;
+	if (hydrationStarted && state.passthrough) placePassthroughArm(state, caught);
+	blockRare(caught).leaveHandler = state.fail;
 	const fromFallback = FALLBACK_FAILED;
 	FALLBACK_FAILED = false;
 	// It waits as part of the transition. Nobody sees a hidden one, so that doesn't hold it back.
@@ -3863,30 +4298,55 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 		if ((CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE)) && parent !== null)
 			throw nextError;
 		if (parent !== null) {
+			const owner = state.parentBlock.idState.renderOwner;
+			const attempt = owner?.generation;
 			try {
-				parent(nextError);
+				const outer = parent(nextError, caught.currentRenderMode ?? 'urgent');
+				// If that @catch waits, the root can drop this attempt. The next one reports the error.
+				if (owner?.generation === attempt) reportCaughtError(state.parentBlock, nextError, outer);
 			} finally {
 				// Another renderer may have taken it: no boundary cleared this.
 				FALLBACK_FAILED = false;
 			}
 		}
-		// No boundary is left for the transition: the drain reports it and removes the root.
-		else if (FAILED_STEP && fromFallback) throw nextError;
+		// No boundary is left for the transition, for the retry of a @pending around this one, or
+		// for a render that finds the @catch failed: its caller reports it and removes the root.
+		else if (
+			(FAILED_STEP && fromFallback) ||
+			(nested && (again || (KEEP_FAILED_DRIVER && outermostHiddenTry(state as TrySlot) !== null)))
+		)
+			throw nextError;
 		else console.error('catch body threw, no outer tryBlock:', nextError);
 	} finally {
 		// The arm is new, and a hidden Activity around it may not render again.
 		const hiddenActivity = ACTIVITY_SLOTS_USED ? findHiddenActivity(state.parentBlock) : null;
 		if (hiddenActivity !== null) SCHEDULED_VISIBILITY_DRIVER!.rehide!(hiddenActivity);
+		if (SCHEDULED_VISIBILITY_DRIVER && SCHEDULED_VISIBILITY_DRIVER.hideArm)
+			SCHEDULED_VISIBILITY_DRIVER.hideArm(state, caught);
 		if (reportInline && !control && ROOT_ERROR_HANDLERS) registeredEnqueueInlineCaughtError(state);
 	}
 }
 
-/** Walk Block.parentBlock chain looking for a `rare.tryHandler` registration. */
-export function findTryHandler(block: Block | null): TryHandler | null {
+function renderCatchArm(state: TrySlot | ErrorSlot): void {
+	const caught = state.block;
+	// A @catch that failed has no block. It fails again.
+	if (caught === null) return mountCatchArm(state, state.err, true);
+	caught.body = state.catchBody!;
+	caught.props = catchProps(state.err, state.reset, false);
+	caught.extra = state.env;
+	renderBlock(caught);
+}
+
+/**
+ * Walk Block.parentBlock chain looking for a `rare.tryHandler` registration.
+ * `leaving`: content of a @catch or @pending can still use the @catch of its own @try.
+ */
+export function findTryHandler(block: Block | null, leaving = false): TryHandler | null {
 	if (!CATCH_ARM_ENABLED) return null;
 	const origin = block;
 	let b: Block | null = block;
 	while (b) {
+		if (leaving && b.rare?.leaveHandler) return b.rare.leaveHandler;
 		const h = b.rare?.tryHandler;
 		// Suspense-only slots route wakeables, but do not claim application errors.
 		// Skipping them also keeps root error reporting on the uncaught channel.
@@ -3894,6 +4354,17 @@ export function findTryHandler(block: Block | null): TryHandler | null {
 		b = b.parentBlock;
 	}
 	return RENDERER_REGION_OWNER_COUNT ? rendererRegionTryHandler(origin) : null;
+}
+
+/** The content around the nearest @try that can show an error of `block` now. */
+export function findCatchPlace(block: Block | null): Block | null {
+	if (!CATCH_ARM_ENABLED) return null;
+	for (; block !== null; block = block.parentBlock) {
+		const rare = block.rare;
+		const caught = rare?.leaveHandler || (rare?.tryHandler && rare.trySlot?.catchBody !== null);
+		if (caught && !block.parentBlock!.disposed) return block.parentBlock;
+	}
+	return null;
 }
 
 /**
@@ -3940,7 +4411,8 @@ export function handleRenderError(block: Block, err: any, mode = block.currentRe
 		let b: Block | null = block;
 		while (b) {
 			const h = b.rare?.suspenseHandler;
-			if (h) {
+			// A @catch doesn't wait in its own @try, but in the next boundary.
+			if (h && b.rare!.trySlot?.branch !== 0) {
 				h(err.thenable, block, mode);
 				return;
 			}
@@ -3951,17 +4423,72 @@ export function handleRenderError(block: Block, err: any, mode = block.currentRe
 			external(err.thenable);
 			return;
 		}
-		if (suspendRootRender(block, err)) return;
+		if (suspendRootRender(block, err, mode)) return;
 		throw err;
 	}
 	if (CATCH_ARM_ENABLED) {
 		const h = findTryHandler(block);
 		if (h) {
-			reportCaughtError(block, err, h(err));
+			reportCaughtError(block, err, h(err, mode ?? 'urgent'));
 			return;
 		}
 	}
 	throw err;
+}
+
+function installCatchArm(): void {
+	enableCatchArm();
+	installContextCatch(renderContextReader);
+}
+
+/**
+ * Render a reader of a changed context below `root`, a component that was skipped.
+ * The @catch between the two doesn't render now and can't catch anything, so its
+ * handler gets the error here, as after an update of the reader itself. Returns the
+ * content of the @try that took it.
+ */
+function renderContextReader(block: Block, root: Block): Block | null {
+	const mark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	try {
+		renderBlock(block);
+	} catch (error) {
+		if (TRANSITION_ROOT_DRIVER && mark >= 0) truncateSliceUnwind(mark, error);
+		return catchBelow(block, root, error);
+	}
+	// The rest of the reader renders in a later slice.
+	if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
+		wrapSliceBoundary(mark, null, null, null, (error) => {
+			catchBelow(block, root, error);
+		});
+	return null;
+}
+
+function catchBelow(
+	block: Block,
+	root: Block,
+	error: unknown,
+	mode = block.currentRenderMode,
+): Block {
+	const mark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
+	for (let b = block; b !== root; b = b.parentBlock!) {
+		if (ROOT_SUSPENSE && isSuspenseException(error)) break;
+		if (!b.rare?.tryHandler || b.rare.trySlot?.catchBody === null) continue;
+		try {
+			handleRenderError(block, error, mode);
+			// The rest of the fallback renders in a later slice. If it fails there, the next
+			// boundary takes that error.
+			if (TRANSITION_ROOT_DRIVER && mark >= 0 && SLICE_YIELDED && sliceUnwindLength() > mark)
+				wrapSliceBoundary(mark, null, null, null, (next) => {
+					catchBelow(b.parentBlock!, root, next, mode);
+				});
+			return b;
+		} catch (next) {
+			// Its fallback failed: the next boundary takes that error.
+			error = next;
+			block = b.parentBlock!;
+		}
+	}
+	throw error;
 }
 
 /** A detached retry has no scheduler drain to report and dispose a failed root. */

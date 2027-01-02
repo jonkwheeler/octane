@@ -11,7 +11,6 @@ import type {
 	Scope,
 	Block,
 	SuspenseRefEntry,
-	UncommittedRefAttaches,
 	ActivitySlot,
 	EffectSlot,
 } from './types.js';
@@ -30,6 +29,9 @@ import {
 	SLICE_YIELDED,
 	ensureHydrationSlots,
 	RENDERER_REGION_OWNER_COUNT,
+	setUnattachedRef,
+	UNATTACHED_REFS,
+	NATIVE_READ_PUBLICATIONS,
 } from './drivers.js';
 import {
 	EFFECT_HOOKS,
@@ -42,7 +44,6 @@ import { renderBlock } from './signal-owners.js';
 import {
 	queueRefDetach,
 	blockSubtreeDisposed,
-	refAttachWasDiscarded,
 	type ActivityRefState,
 	commitRef,
 	type FragmentRefValue,
@@ -57,6 +58,7 @@ import {
 	scheduleRender,
 	ensureActivityVisibilityDriver,
 	hideActivityRefs,
+	reportEffectError,
 } from './engine.js';
 import { INSERTION, PASSIVE, discardSubtreeRefAttaches } from './effects.js';
 import { HIDDEN_REVEAL_ACTIONS, publishHiddenRevealActions, inInactiveSubtree } from './hooks.js';
@@ -364,6 +366,15 @@ function queueCurrentActivityRefs(activity: ActivitySlot): void {
 	}
 }
 
+/** A root render queues them after its writes, which can still change a ref. */
+function queueActivityRefs(activity: ActivitySlot): void {
+	const transaction = ROOT_RENDER_TRANSACTION;
+	if (transaction !== null && !transaction.aborted) {
+		discardSubtreeRefAttaches(activity.block!);
+		transaction.ops.push(queueCurrentActivityRefs, activity);
+	} else queueCurrentActivityRefs(activity);
+}
+
 export function suspendHiddenActivity(
 	state: ActivitySlot,
 	thenable: TrackedThenable<unknown>,
@@ -647,13 +658,13 @@ function activityBlockImpl(
 				TRANSITION_ROOT_DRIVER.defer(() => {
 					if (b.disposed || state.hidden) return;
 					state.pendingInsertions = null;
-					if (REF_ATTACH_DRIVER) queueCurrentActivityRefs(state);
+					if (REF_ATTACH_DRIVER) queueActivityRefs(state);
 					publishHiddenRevealActions(state);
 				});
 				return;
 			}
 			state.pendingInsertions = null;
-			if (REF_ATTACH_DRIVER) queueCurrentActivityRefs(state);
+			if (REF_ATTACH_DRIVER) queueActivityRefs(state);
 		} else {
 			// visible → visible: ordinary re-render in place.
 			renderBlock(b);
@@ -701,8 +712,9 @@ export function forEachSubtreeChild(
 				// Value-position portals keep their Block inside `portal`, not `block`.
 				// They remain logical descendants for Suspense effect/ref visibility.
 				if (PORTAL_EVENTS_USED && val.portal?.block) visit(val.portal.block);
-			} else if (val.block) {
-				visit(val.block);
+			} else {
+				if (val.block) visit(val.block);
+				else if (val.lite != null) visit(val.lite);
 				if (
 					ROOT_SUSPENSE &&
 					includeHiddenTry &&
@@ -712,10 +724,32 @@ export function forEachSubtreeChild(
 				) {
 					visit(val.tryBlock);
 				}
-			} else if (val.lite != null) visit(val.lite);
+			}
 		}
 	}
 	if (children !== null) for (; c < children.length; c++) visit(children[c].scope);
+}
+
+/** A cleanup of content that gets hidden threw. Without a @catch, the page stays. */
+function reportHideError(scope: Scope, err: unknown): void {
+	if (err instanceof MaximumUpdateDepthError) throw err;
+	const handler =
+		CATCH_ARM_ENABLED || RENDERER_REGION_OWNER_COUNT ? findTryHandler(scope.block, true) : null;
+	if (handler !== null) reportEffectError(scope.block, err, handler);
+	else console.error(err);
+}
+
+function detachHiddenRef(ref: any, el: Element | FragmentInstance, scope: Scope): void {
+	// It never got its element: a render that was dropped queued its attach.
+	if (UNATTACHED_REFS !== null && UNATTACHED_REFS.get(el) === ref) return;
+	setUnattachedRef(el, ref);
+	// Nor if a newer render held its attach back.
+	if (NATIVE_READ_PUBLICATIONS && NATIVE_READ_PUBLICATIONS.unpublishedRef(el, ref)) return;
+	try {
+		commitRef(ref, null, el);
+	} catch (err) {
+		reportHideError(scope, err);
+	}
 }
 
 // Detach every host ref in a subtree (object refs → null, callback refs called with
@@ -733,7 +767,6 @@ export function detachRegisteredSubtreeRefs(
 	out: SuspenseRefEntry[],
 	shouldDetach: boolean = true,
 	includeHiddenTry: boolean = true,
-	uncommitted: UncommittedRefAttaches | null = null,
 	activityRefs: WeakMap<Element | FragmentInstance, ActivityRefState> | null = null,
 ): void {
 	// Keep recursion on a local helper so top-level `detachRegisteredSubtreeRefs`
@@ -744,7 +777,7 @@ export function detachRegisteredSubtreeRefs(
 		// whose props may hold a ref — walk the DOM subtree for them.
 		const deoptRoot = (current as any).deoptNode as Node | null | undefined;
 		if (deoptRoot != null && DEOPT_REF_DETACH)
-			DEOPT_REF_DETACH(deoptRoot, out, shouldDetach, current, uncommitted, activityRefs);
+			DEOPT_REF_DETACH(deoptRoot, out, shouldDetach, current, activityRefs);
 		const rm = current.refFields;
 		if (rm !== null) {
 			const bag = current.slots[0];
@@ -774,9 +807,7 @@ export function detachRegisteredSubtreeRefs(
 					ref ??= activityRefs?.get(el)?.connected;
 					if (ref == null) continue;
 					out.push({ ref, el, scope: current });
-					if (shouldDetach && !refAttachWasDiscarded(uncommitted, el, ref)) {
-						commitRef(ref, null, el);
-					}
+					if (shouldDetach) detachHiddenRef(ref, el, current);
 				}
 			}
 		}
@@ -789,14 +820,12 @@ export function detachRegisteredSubtreeRefs(
 				const ref = s.ref ?? activityRefs?.get(s.el)?.connected;
 				if (ref != null) {
 					out.push({ ref, el: s.el, scope: current });
-					if (shouldDetach && !refAttachWasDiscarded(uncommitted, s.el, ref)) {
-						commitRef(ref, null, s.el);
-					}
+					if (shouldDetach) detachHiddenRef(ref, s.el, current);
 				}
 			}
 			// childSlot managing a pure-host de-opt node — same DEOPT_DESC walk.
 			if (s.__kind === 'childSlot' && s.hostNode != null && DEOPT_REF_DETACH) {
-				DEOPT_REF_DETACH(s.hostNode, out, shouldDetach, current, uncommitted, activityRefs);
+				DEOPT_REF_DETACH(s.hostNode, out, shouldDetach, current, activityRefs);
 			}
 		}
 		forEachSubtreeChild(current, walk, includeHiddenTry);
@@ -810,7 +839,7 @@ export function collectVisibleSubtreeRefs(
 	out: SuspenseRefEntry[],
 	activityRefs: WeakMap<Element | FragmentInstance, ActivityRefState> | null = null,
 ): void {
-	if (REF_ATTACH_DRIVER) detachRegisteredSubtreeRefs(scope, out, false, false, null, activityRefs);
+	if (REF_ATTACH_DRIVER) detachRegisteredSubtreeRefs(scope, out, false, false, activityRefs);
 }
 
 // Walk a de-opt-built DOM subtree detaching every stamped descriptor ref
@@ -827,7 +856,6 @@ export function detachDeoptTreeRefs(
 	out: SuspenseRefEntry[] | null,
 	shouldDetach: boolean = true,
 	ownerScope?: Scope,
-	uncommitted: UncommittedRefAttaches | null = null,
 	activityRefs: WeakMap<Element | FragmentInstance, ActivityRefState> | null = null,
 ): void {
 	function walk(node: Node): void {
@@ -836,9 +864,7 @@ export function detachDeoptTreeRefs(
 			if (out !== null) {
 				// Suspense-hide: detach NOW (the caller re-attaches on reveal).
 				out.push({ ref, el: node as Element, scope: ownerScope! });
-				if (shouldDetach && !refAttachWasDiscarded(uncommitted, node as Element, ref)) {
-					commitRef(ref, null, node as Element);
-				}
+				if (shouldDetach) detachHiddenRef(ref, node as Element, ownerScope!);
 			} else {
 				// Teardown: DEFER the detach to commit (drainRefDetaches), before the
 				// mount attaches. Teardown runs mid-render (reconcile/unmount), and a
@@ -927,11 +953,7 @@ export const deactivateScope = function deactivateScope(
 				try {
 					runEffectCleanupCallback(cleanup, e.phase, scope);
 				} catch (err) {
-					if (err instanceof MaximumUpdateDepthError) throw err;
-					const handler =
-						CATCH_ARM_ENABLED || RENDERER_REGION_OWNER_COUNT ? findTryHandler(scope.block) : null;
-					if (handler !== null) handler(err);
-					else console.error(err);
+					reportHideError(scope, err);
 				}
 			}
 			// Force the setup to re-enqueue + re-fire when the subtree reactivates.

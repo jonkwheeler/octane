@@ -24,6 +24,8 @@ import {
 	type HydratePrefetchDriver,
 } from '../hydrate-capability-drivers.js';
 import { withHydrateInteraction } from '../hydration/hydrate-interaction-driver.js';
+import type { IndependentHydrateActivator } from '../hydration/independent-island.js';
+import type { IndependentHydrateManifest } from '../independent-hydration-protocol.js';
 import type {
 	HydrationPrefetchFunction,
 	HydrationPrefetchStrategy,
@@ -48,7 +50,7 @@ import type {
 	HydrateSlot,
 	TrySlot,
 } from './types.js';
-import { scopeSignalOwner, renderBlock } from './signal-owners.js';
+import { linkAuthoredChildren, scopeSignalOwner, renderBlock } from './signal-owners.js';
 import { journalRootProperty, scheduleRender } from './engine.js';
 import { useEffect, useId } from './hooks.js';
 import {
@@ -59,7 +61,7 @@ import {
 } from './use.js';
 import { CONTEXT_CHILD, type Context } from './context.js';
 import { CURSOR, isRendererHydrationStyle, type HydrationCapability } from './hydration.js';
-import { enableHydrateSuspense } from './suspense.js';
+import { enablePending } from './suspense.js';
 import {
 	CURRENT_SCOPE,
 	CURRENT_BLOCK,
@@ -75,6 +77,7 @@ import {
 	CHILDREN_CAPTURES,
 	CHILDREN_SIGNAL_OWNER,
 	childrenAsBody,
+	renderBoundaryChildren,
 } from './component-slots.js';
 import { childSlot } from './child-slots.js';
 import { freshSlotEnd, settleFreshSlot } from './branches.js';
@@ -90,7 +93,11 @@ import {
 } from './commit.js';
 import { getFirstChild, getNextSibling, DeferredHydrationSuspension } from './templates.js';
 import { ensureHydrationSlots, ROOT_RENDER_ROLLBACK } from './drivers.js';
-import { enableHydrateDiscardTracking, markChildrenSignalOwnersUsed } from '../capability-flags.js';
+import {
+	CHILDREN_SIGNAL_OWNERS_USED,
+	enableHydrateDiscardTracking,
+	markChildrenSignalOwnersUsed,
+} from '../capability-flags.js';
 import { HYDRATE_SUSPENSE_DRIVER } from '../hydrate-suspense-driver.js';
 import { ROOT_SUSPENSE, rollbackEntry, rollbackOnlyEntry } from '../rollback-flag.js';
 
@@ -130,10 +137,10 @@ export type InternalHydrateProps = HydrateProps & {
 	__load?: () => Promise<HydrateLoadResult>;
 	/** Latest lexical values consumed by the compiler-generated split child. */
 	__data?: unknown[];
-	/** Compiler-owned independent island descriptor; the document bootstrap owns activation. */
+	/** Compiler-owned independent island descriptor; the document bootstrap activates server HTML. */
 	__independent?: unknown;
-	/** Bundler graph edge only. Runtime must never evaluate the lexical parent through it. */
-	__independentLoad?: () => Promise<unknown>;
+	/** Loads the activator of an island that first mounts on the client. Never evaluates the lexical parent. */
+	__independentLoad?: () => Promise<{ default: IndependentHydrateActivator }>;
 };
 
 // Created only for the rare activation that races a renderer stream. Keep the
@@ -380,6 +387,13 @@ function resolveHydrateStrategy(state: HydrateSlot): HydrationStrategy {
 	return strategy;
 }
 
+// Inline children render in the boundary's try body but belong to the template
+// that authored them (see markChildrenBlock).
+function renderInlineHydrateChildren(body: ComponentBody, scope: Scope, extra: unknown): void {
+	if (CHILDREN_SIGNAL_OWNERS_USED) linkAuthoredChildren(scope, body);
+	body(undefined, scope, extra);
+}
+
 function renderHydrateChild(state: HydrateSlot, scope: Scope, extra: unknown): void {
 	if (state.loadedBody !== null) {
 		// The module is cached, but its captures are render data. Read the latest
@@ -388,14 +402,16 @@ function renderHydrateChild(state: HydrateSlot, scope: Scope, extra: unknown): v
 		state.loadedBody(state.props.__data, scope, extra);
 		return;
 	}
-	childrenAsBody(state.props.children)(undefined, scope, extra);
+	const body = childrenAsBody(state.props.children);
+	if (CHILDREN_SIGNAL_OWNERS_USED) linkAuthoredChildren(scope, body);
+	renderBoundaryChildren(body, scope, extra);
 }
 
 function renderCompiledHydrateChild(state: HydrateSlot, scope: Scope, extra: unknown): void {
 	if (state.loadedBody !== null) {
 		state.loadedBody(state.props.__data, scope, extra);
 	} else {
-		(state.props.children as ComponentBody)(undefined, scope, extra);
+		renderInlineHydrateChildren(state.props.children as ComponentBody, scope, extra);
 	}
 }
 
@@ -550,11 +566,6 @@ export function hydrateBoundaryRange(
 	renderBlock(slot.block);
 }
 
-function attachHydrateContentSignalOwner(contentBody: ComponentBody, get: () => unknown): void {
-	markChildrenSignalOwnersUsed();
-	Object.defineProperty(contentBody, CHILDREN_SIGNAL_OWNER, { get });
-}
-
 function hydrateBoundaryBody(state: HydrateSlot): ComponentBody {
 	return createHydrateBoundaryBody(state, renderHydrateChild, (_props, scope) => {
 		childSlot(scope, 0, scope.block.parentNode, state.props.fallback, scope.block.endMarker);
@@ -570,7 +581,7 @@ function splitHydrateBoundaryBody(state: HydrateSlot): ComponentBody {
 function compiledHydrateBoundaryBody(state: HydrateSlot): ComponentBody {
 	const contentBody: ComponentBody = (_props, scope, extra) => {
 		try {
-			(state.props.children as ComponentBody)(undefined, scope, extra);
+			renderInlineHydrateChildren(state.props.children as ComponentBody, scope, extra);
 		} catch (error) {
 			if (
 				ROOT_SUSPENSE &&
@@ -585,10 +596,6 @@ function compiledHydrateBoundaryBody(state: HydrateSlot): ComponentBody {
 		state.hydrated = true;
 		useEffect(notifyHydrateBoundary as EffectFn, [state, scope], HYDRATE_NOTIFY_SLOT);
 	};
-	attachHydrateContentSignalOwner(
-		contentBody,
-		() => (state.props.children as any)?.[CHILDREN_SIGNAL_OWNER],
-	);
 	return (_props, scope) => {
 		hydrateBoundaryRange(
 			scope,
@@ -606,7 +613,7 @@ function createHydrateBoundaryBody(
 	renderChild: typeof renderHydrateChild,
 	pendingBody: ComponentBody,
 ): ComponentBody {
-	enableHydrateSuspense();
+	enablePending();
 	let waitingForFirstModule =
 		pendingBody === EMPTY_HYDRATE_PENDING &&
 		!state.serverPreserved &&
@@ -651,15 +658,14 @@ function createHydrateBoundaryBody(
 		// Runtime-owned effect bodies receive their dependency tuple as arguments.
 		useEffect(notifyHydrateBoundary as EffectFn, [state, scope], HYDRATE_NOTIFY_SLOT);
 	};
-	// The children render in this internal try body but belong to the template
-	// that authored them (see markChildrenBlock), so the body's signal owner links
-	// to that template's owner once created (see scopeSignalOwner). A split
-	// boundary's children are written between its tags: that template renders it.
-	attachHydrateContentSignalOwner(contentBody, () =>
-		state.props.__load === undefined
-			? (state.props.children as any)?.[CHILDREN_SIGNAL_OWNER]
-			: scopeSignalOwner(state.parentBlock.signalInstanceParent),
-	);
+	// A split boundary's children are written between its tags, so its content
+	// links to the template that renders the boundary (see scopeSignalOwner).
+	if (state.props.__load !== undefined) {
+		markChildrenSignalOwnersUsed();
+		Object.defineProperty(contentBody, CHILDREN_SIGNAL_OWNER, {
+			get: () => scopeSignalOwner(state.parentBlock.signalInstanceParent),
+		});
+	}
 	return (_props, scope) => {
 		if (
 			waitingForFirstModule &&
@@ -938,7 +944,6 @@ function requestHydrateBoundary(state: HydrateSlot): void {
 
 function installHydrateBoundary(state: HydrateSlot): () => void {
 	if (!state.serverPreserved || state.hydrated) return () => undefined;
-	if (state.independent) return () => teardownHydrateBoundary(state);
 	const strategy = resolveHydrateStrategy(state);
 	if (strategy._t === 'never') {
 		state.strategyCleanup = null;
@@ -1027,8 +1032,10 @@ function adoptHydrateWrapper(
 	// it is placed.
 	if (!serverPreserved) {
 		wrapper.setAttribute(HYDRATE_ID_ATTR, boundaryId);
-		wrapper.setAttribute(HYDRATE_WHEN_ATTR, hydrateStrategyType(props.when));
+		// Without a strategy, the document's intent capture leaves an island that
+		// mounts at once alone.
 		if (independent) wrapper.setAttribute(HYDRATE_INDEPENDENT_ATTR, '');
+		else wrapper.setAttribute(HYDRATE_WHEN_ATTR, hydrateStrategyType(props.when));
 	}
 	if (hydration !== null) hydration.insertRoot(wrapper, parentBlock);
 	else {
@@ -1077,7 +1084,7 @@ function createHydrateSlot(
 		props,
 		parentBlock,
 		boundaryId,
-		props.__independent !== undefined,
+		false,
 	);
 	if (HYDRATE_INTERACTION_DRIVER) HYDRATE_INTERACTION_DRIVER.init(wrapper.ownerDocument);
 
@@ -1085,12 +1092,7 @@ function createHydrateSlot(
 	let end: Comment | null = null;
 	let seedRaw: string | null = null;
 	let nativeSeedRaw: string | null = null;
-	// An independent root may already have compacted its server ranges. The
-	// parent reserves its IDs but owns only the wrapper, never its child list or
-	// seed sidecars, regardless of which root hydrates first.
-	if (props.__independent !== undefined) {
-		// No parent-owned content range.
-	} else if (serverPreserved && isBlockOpen(getFirstChild(wrapper))) {
+	if (serverPreserved && isBlockOpen(getFirstChild(wrapper))) {
 		start = getFirstChild(wrapper) as Comment;
 		end = hydration!.close(start);
 		// The commit removes the sidecars, which an attempt that replaces a
@@ -1180,12 +1182,12 @@ function createHydrateSlot(
 		hasError: false,
 		error: undefined,
 		replays: [],
-		independent: props.__independent !== undefined,
+		independent: false,
 		initialCaptures: null,
 		next: null,
 	};
 	if (nativeSeedRaw !== null) state.nativeSeedRaw = nativeSeedRaw;
-	if (serverPreserved && !state.independent) {
+	if (serverPreserved) {
 		state.initialCaptures = {
 			props,
 			contexts: CONTEXT_CHILD ? collectHydrateContexts(scope) : null,
@@ -1194,7 +1196,7 @@ function createHydrateSlot(
 	}
 	scope.slots[0] = state;
 	registerSlot(scope, state);
-	if (!state.independent && HYDRATE_INTERACTION_DRIVER) {
+	if (HYDRATE_INTERACTION_DRIVER) {
 		state.intentBoundary = HYDRATE_INTERACTION_DRIVER.register(
 			wrapper,
 			state,
@@ -1204,14 +1206,10 @@ function createHydrateSlot(
 	}
 	block.body = boundaryBody(state);
 	const initialStrategy = resolveHydrateStrategy(state);
-	const pendingIntents =
-		state.independent || !HYDRATE_INTERACTION_DRIVER
-			? undefined
-			: HYDRATE_INTERACTION_DRIVER.takePending(wrapper);
-	if (state.independent) {
-		// bootstrapIndependentHydration owns the preserved children and intent
-		// listener. The parent root retains only the wrapper's outer lifetime.
-	} else if (serverPreserved && pendingIntents !== undefined && initialStrategy._t !== 'never') {
+	const pendingIntents = HYDRATE_INTERACTION_DRIVER
+		? HYDRATE_INTERACTION_DRIVER.takePending(wrapper)
+		: undefined;
+	if (serverPreserved && pendingIntents !== undefined && initialStrategy._t !== 'never') {
 		state.replays.push(...pendingIntents.filter((intent) => !intent.earlyBinding));
 		requestHydrateBoundary(state);
 	} else if (serverPreserved) {
@@ -1354,11 +1352,15 @@ function initializeHydrateComponent(
 			const props = rawProps as InternalHydrateProps;
 			const boundaryId = useId(HYDRATE_ID_SLOT);
 			let state = scope.slots[0] as HydrateSlot | undefined;
+			if (props.__independent !== undefined && state?.independent !== false) {
+				renderIndependentIsland(props, scope, boundaryId);
+				return;
+			}
 			let renderedChild = false;
 			if (state === undefined) {
 				state = createHydrateSlot(props, scope, boundaryId, boundaryBody);
 			} else {
-				if (state.independent !== (props.__independent !== undefined)) {
+				if (state.independent || props.__independent !== undefined) {
 					throw new Error(formatClientError(66));
 				}
 				const surroundingUpdate = state.props !== props || state.contextChanged;
@@ -1368,7 +1370,7 @@ function initializeHydrateComponent(
 				// A client-only boundary has no server HTML to gate: like its first mount
 				// and installHydrateBoundary, it ignores the strategy, so a pending render
 				// re-enters with new props instead of leaving them to a promise replay.
-				if (!state.independent && !state.hydrated && state.serverPreserved) {
+				if (!state.hydrated && state.serverPreserved) {
 					const strategy = resolveHydrateStrategy(state);
 					if (strategy._t === 'never') {
 						// Only the hydration trigger changes here. Preparation has an independent
@@ -1387,10 +1389,6 @@ function initializeHydrateComponent(
 				}
 			}
 
-			if (state.independent) {
-				useEffect(() => installHydrateBoundary(state!), [state], HYDRATE_SETUP_SLOT);
-				return;
-			}
 			if (state.hasError) throw state.error;
 			if (
 				!state.hydrated &&
@@ -1593,26 +1591,87 @@ export const __HydrateSplit: ComponentBody<HydrateProps> = /* @__PURE__ */ withH
 );
 
 /**
- * Compiler-proven independent island. Its own root (`bootstrapIndependentHydration`)
- * owns the preserved children and intent capture, so the hosting render only
- * adopts/creates the wrapper, reserves server IDs, and keeps the wrapper's outer
- * lifetime without retaining deferred strategy, prefetch, or replay machinery.
+ * Compiler-proven independent island. Its own root owns its content and intent
+ * capture, and may already have compacted its server ranges. So the hosting
+ * render only adopts/creates the wrapper, reserves server IDs, and keeps the
+ * wrapper's outer lifetime without retaining deferred strategy, prefetch, or
+ * replay machinery.
  */
+function renderIndependentIsland(
+	props: InternalHydrateProps,
+	scope: Scope,
+	boundaryId: string,
+): void {
+	const current = scope.slots[0] as HydrateSlot | undefined;
+	if (current !== undefined) {
+		if (current.hasError) throw current.error;
+		return;
+	}
+	const { wrapper, serverPreserved } = adoptHydrateWrapper(props, scope.block, boundaryId, true);
+	const slot = { __kind: 'hydrateBlockSlot', wrapper, independent: true } as HydrateSlot;
+	scope.slots[0] = slot;
+	if (!serverPreserved && props.__independentLoad !== undefined) {
+		registerSlot(scope, slot);
+		mountIndependentIsland(slot, scope.block, props, boundaryId);
+	}
+}
+
+/**
+ * Render an island that first mounts on the client, at once like any boundary
+ * without server HTML. The document bootstrap starts only the islands of the
+ * server's HTML, so this one's host starts and ends its root.
+ */
+function mountIndependentIsland(
+	slot: HydrateSlot,
+	host: Block,
+	props: InternalHydrateProps,
+	boundaryId: string,
+): void {
+	let root: { unmount(): void } | void;
+	let unmounted = false;
+	const island = props.__independent as { captures?: unknown[] };
+	const signalOwner = host.idState.renderOwner?.signalOwner;
+	slot.__flags = SLOT_FLAG_TEARDOWN;
+	slot.__teardown = () => {
+		unmounted = true;
+		// After the render that removes the wrapper: a render cannot end a root.
+		queueMicrotask(() => root?.unmount());
+	};
+	const failed = (error: unknown): void => {
+		if (unmounted) return;
+		slot.hasError = true;
+		slot.error = error;
+		scheduleRender(host);
+	};
+	atCommit(async (element) => {
+		try {
+			const { default: activate } = await props.__independentLoad!();
+			if (unmounted) return;
+			root = await activate({
+				element,
+				manifest: { boundaryId, idSeed: 0 } as IndependentHydrateManifest,
+				// A split child passes its nested islands their captures alone.
+				captures: island.captures ?? (island as unknown[]),
+				intents: [],
+				hydrated: () => element.dispatchEvent(new Event('octane:hydrated', { bubbles: true })),
+				failed,
+				...(signalOwner === undefined ? {} : { signalOwner }),
+			});
+			if (unmounted) root?.unmount();
+		} catch (error) {
+			failed(error);
+		}
+	}, slot.wrapper);
+}
+
 function initializeIndependentHydrateComponent(): ComponentBody<HydrateProps> {
 	return markComponentFlags<ComponentBody<HydrateProps>>(
 		function Hydrate(rawProps, scope) {
 			const props = rawProps as InternalHydrateProps;
 			const boundaryId = useId(HYDRATE_ID_SLOT);
-			if (scope.slots[0] === undefined) {
-				const { wrapper } = adoptHydrateWrapper(props, scope.block, boundaryId, true);
-				scope.slots[0] = {
-					__kind: 'hydrateBlockSlot',
-					wrapper,
-					independent: true,
-				} as unknown as HydrateSlot;
-			} else if (props.__independent === undefined) {
+			if (scope.slots[0] !== undefined && props.__independent === undefined)
 				throw new Error(formatClientError(66));
-			}
+			renderIndependentIsland(props, scope, boundaryId);
 		},
 		COMPONENT_FLAG_BOUNDARY,
 		'Hydrate',

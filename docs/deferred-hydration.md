@@ -260,6 +260,19 @@ rejects function-as-children, hook calls directly inside the extracted JSX, and
 with `split={false}`. Ordinary lexical values can be captured by the generated
 child component.
 
+A split child receives these values from the last render of the component around
+it, not the variables themselves. This has two consequences:
+
+- The child can't assign them. `count++` is a compile error
+  (`OCTANE_HYDRATE_CAPTURE_ASSIGNMENT`) if `count` is declared outside the
+  boundary. Keep the value in state, or assign it in a function outside the
+  boundary and call that function. Only a module variable that nothing else uses
+  can be assigned, because it moves into the child's chunk.
+- The child doesn't see a change that no render followed. With `let socket;` at
+  the top of the module and an effect that assigns it, `socket.send()` in a split
+  child finds `undefined`. Read the variable in a function outside the boundary,
+  such as `const getSocket = () => socket`, or keep the value in a ref.
+
 A scoped `<style>` whose whole lexical style scope sits inside the split child
 compiles (plan S8.5). The scope is the children list the block is written in:
 its sibling blocks and the host elements they stamp. Both the server compile and
@@ -332,11 +345,22 @@ components, preserving edits made to uncontrolled inputs before activation.
 
 A parent root that falls back for a hydration mismatch elsewhere keeps its
 independent widgets. Its client render takes each widget's server wrapper,
-matched by boundary ID, in place of an empty one, so the widget keeps its DOM
+matched by boundary ID, in place of a new one, so the widget keeps its DOM
 and state, whether it already activated or activates later. The IDs match
 when the client render calls `useId` as often as the server did before the
 widget. A widget whose ID no longer matches is discarded with the rest of the
-server DOM, and the client render leaves its new wrapper empty.
+server DOM and mounts on the client instead. So is one inside an ordinary
+boundary that the client renders again.
+
+A widget that first mounts on the client has no server HTML to keep, so it
+renders as soon as its module is loaded, whatever its `when`, as an ordinary
+boundary does. Until then its wrapper is empty, also with a `fallback`. Like
+every independent widget, it has a root of its own: it reads no context from its
+parent, and it keeps the values it captured at first. A `key` on the boundary
+that changes with a value starts the widget again with the new one. An error that
+the widget does not catch itself goes to the parent's nearest `@catch` as long as
+the widget has not shown its content. After that, as with a widget from the
+server's HTML, it only ends the widget.
 
 When an independent boundary's only child is a prop-less component imported
 from a project `.tsrx` module, and that component is a zero-argument
@@ -345,7 +369,10 @@ program without loading the renderer. Selection is automatic: the island asks
 the view's own module, which forwards to the ordinary renderer activator for any
 other component. Captured interactions replay once the program has adopted the
 server DOM. Delegated handlers run without restoring a custom signal owner, so
-keep the view's state in module or document signals.
+keep the view's state in module or document signals. Such a view only adopts
+server HTML. Where the island first mounts on the client, it stays empty, and
+development logs an error. There, put an element around the view, or leave out
+`independent`.
 
 An independent boundary never calls `onHydrated`, because its parent may never
 run on the client. Instead, the widget dispatches a bubbling `octane:hydrated`

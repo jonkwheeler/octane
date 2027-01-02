@@ -9,6 +9,7 @@ import {
 	beginHydratingRootRender,
 	endRootRender,
 	requeuePassiveEffect,
+	effectEventCommitActions,
 } from './render.js';
 import { hydrating } from '../hydration-flag.js';
 import { ROOT_SUSPENSE } from '../rollback-flag.js';
@@ -76,6 +77,7 @@ import type {
 	SlotNext,
 	SuspenseRefEntry,
 	ElementDescriptor,
+	TryHandler,
 	TrySlot,
 	RootContainer,
 } from './types.js';
@@ -83,6 +85,7 @@ import {
 	ROOT_ERROR_HANDLERS,
 	registerRootOptions,
 	installRootErrorOptions,
+	installEffectEventActions,
 	installRootOptions,
 	reportUncaughtError,
 	installHydrationDriver,
@@ -92,6 +95,7 @@ import {
 } from './drivers.js';
 import {
 	ELEMENT_DESCRIPTORS,
+	EFFECT_EVENT_ACTIONS_USED,
 	GENERIC_ROOTS_USED,
 	installGenericRoot,
 	ROOT_SIGNAL_OPTIONS,
@@ -109,6 +113,7 @@ import {
 	createdInRootRender,
 	rollbackRootRender,
 	commitRootRenders,
+	COMMITTING_OWNER,
 	type EffectEventCommitAction,
 	scheduleRender,
 	drainHydrationRenderPhaseUpdates,
@@ -290,35 +295,44 @@ export function invokeRootErrorHandler(handler: (error: unknown) => void, err: u
 	}
 }
 
-/** Report a boundary-claimed error to the owning root's onCaughtError, if any. */
+/**
+ * Report a boundary-claimed error to the owning root's onCaughtError. False if there is none.
+ * A render can throw it again, so it only counts with its @catch: `commit` runs the report
+ * in the commit that shows that. Every other error happens once: it's reported even if a
+ * reset takes the @catch away before it shows.
+ */
 export function registeredReportCaughtError(
 	block: Block | null,
 	err: unknown,
-	caught?: Block | null | void,
-): void {
+	caught?: ReturnType<TryHandler>,
+	commit?: (report: () => void) => void,
+): boolean {
 	const h = rootErrorHandlersFor(block)?.onCaughtError;
-	if (h === undefined || caught === null || caught?.disposed) return;
-	if (caught !== undefined) {
-		const hiddenBoundary = findSuspenseHiddenTry(caught);
-		if (hiddenBoundary !== null) {
-			// An error fallback is still render work and may itself suspend. Its
-			// report belongs to the fallback's eventual commit, not to this attempt.
-			// Reuse the boundary reveal queue so a memoized fallback need not render
-			// again, and an abandoned or unmounted catch never reports its old error.
-			const publish = () => {
-				if (caught.disposed) return;
-				const stillHidden = findSuspenseHiddenTry(caught);
-				if (stillHidden !== null) {
-					deferHiddenRevealAction(stillHidden, publish);
-					return;
-				}
-				invokeRootErrorHandler(h, err);
-			};
-			deferHiddenRevealAction(hiddenBoundary, publish);
+	if (h === undefined || caught === null || caught === false || caught?.disposed) return false;
+	// An error fallback is still render work and may itself suspend. Its
+	// report belongs to the fallback's eventual commit, not to this attempt.
+	// Reuse the boundary reveal queue so a memoized fallback need not render
+	// again, and an abandoned or unmounted catch never reports its old error.
+	const publish = () => {
+		// A cleanup's error can take the place of a waiting @catch. This one still counts then.
+		if (
+			commit !== undefined &&
+			caught?.disposed &&
+			(!REPLACED_CATCHES.has(caught) || caught.parentBlock!.disposed)
+		)
 			return;
-		}
-	}
-	invokeRootErrorHandler(h, err);
+		const hidden = caught ? findSuspenseHiddenTry(caught) : null;
+		if (hidden !== null) deferHiddenRevealAction(hidden, publish);
+		else invokeRootErrorHandler(h, err);
+	};
+	// Within a commit it waits for the rest of it: the callback can read or change the page.
+	const report = () =>
+		COMMITTING_OWNER !== null && EFFECT_EVENT_ACTIONS_USED
+			? effectEventCommitActions.push(publish)
+			: publish();
+	if (commit === undefined || (caught && findSuspenseHiddenTry(caught) !== null)) report();
+	else commit(report);
+	return true;
 }
 
 export interface InlineCaughtErrorReport {
@@ -362,6 +376,30 @@ function inlineCaughtErrorOwner(block: Block): ScheduledVisibilityOwner | null {
 	return null;
 }
 
+/**
+ * Before a @catch takes the error of a render. Call the result with the arm: the error is
+ * reported with the commit that shows it, because a later step of the same render can still
+ * wait, fail or be replaced.
+ */
+export function reportWithCommit(block: Block, error: unknown): (caught: Block | null) => void {
+	const owner = block.idState.renderOwner;
+	const generation = owner?.generation;
+	const attempt = owner?.transaction;
+	let shown: (() => void) | undefined;
+	// Ahead of the cleanups of what failed: the errors of those come after this one.
+	if (attempt && !attempt.aborted) attempt.ops.push(() => shown?.(), null);
+	return (caught) => {
+		// If its @catch waits, the root can drop this attempt. The next one reports the error.
+		if (owner?.generation !== generation) return;
+		registeredReportCaughtError(block, error, caught, (report) => {
+			const current = owner?.transaction;
+			if (!current) report();
+			else if (current === attempt) shown = report;
+			else current.ops.push(report, null);
+		});
+	};
+}
+
 /** Catch arms that a cleanup's error replaced, with their own still to report. */
 const REPLACED_CATCHES = new WeakSet<Block>();
 
@@ -370,6 +408,8 @@ const REPLACED_CATCHES = new WeakSet<Block>();
  * has committed, that commit reports its error all the same.
  */
 export function keepInlineCaughtError(state: TrySlot | ErrorSlot): void {
+	// For the reports of its errors. Only an app with a @catch ships them.
+	installEffectEventActions();
 	const block = state.block;
 	if (state.branch !== 0 || block === null) return;
 	// The cleanup's error can already be rendering when it reaches this arm.
@@ -401,7 +441,8 @@ export function registeredEnqueueInlineCaughtError(
 		parked = null;
 		if (!reportsCatch(state, block)) return;
 		const hidden = owner ?? findScheduledVisibilityOwner(block, true);
-		if (hidden !== null) {
+		// If the error of a cleanup has replaced this arm already, its own cleanups have run.
+		if (hidden !== null && !block.disposed) {
 			if (!cleanupRegistered) {
 				cleanupRegistered = true;
 				// A child can be replaced while its hidden owner stays alive. Release
@@ -411,6 +452,8 @@ export function registeredEnqueueInlineCaughtError(
 					parked = null;
 					if (pending === null) return;
 					cancelHiddenRevealAction(pending.owner, pending.entry);
+					// The error of a cleanup takes its place, so it never shows.
+					if (REPLACED_CATCHES.has(block)) invokeRootErrorHandler(handler, error);
 				});
 			}
 			parked = { owner: hidden, entry: deferHiddenRevealAction(hidden, action) };
@@ -436,7 +479,7 @@ export function registeredPublishInlineCaughtErrorReports(
 		const report = reports[i];
 		if (!reportsCatch(report.state, report.block)) continue;
 		const hidden = findScheduledVisibilityOwner(report.block, true);
-		if (hidden !== null) {
+		if (hidden !== null && !report.block.disposed) {
 			report.resume();
 			continue;
 		}
@@ -1328,7 +1371,8 @@ export function createIndependentHydrateActivator(
 	body: ComponentBody,
 ): IndependentHydrateActivator {
 	return (context: IndependentHydrateActivationContext) => {
-		const { captures, element, manifest, hydrated, signalOwner, initialDocumentSignals } = context;
+		const { captures, element, manifest, hydrated, failed, signalOwner, initialDocumentSignals } =
+			context;
 		// The island appends later intent here until this replay takes it or the
 		// root unmounts. Suspended retries replace the root block, not its owner.
 		let intents: HydrationReplayIntent[] | null =
@@ -1355,6 +1399,9 @@ export function createIndependentHydrateActivator(
 				return;
 			}
 			notified = true;
+			// From here on, the island's errors are reported like any other root's.
+			if (failed !== undefined)
+				options.onUncaughtError = rootErrorHandlersFor(scope.block)!.onUncaughtError = undefined;
 			hydrated();
 			const replays = intents;
 			intents = null;
@@ -1403,13 +1450,20 @@ export function createIndependentHydrateActivator(
 				scope.block.endMarker,
 			);
 		};
-		const root = __hydrateVoidRoot(element, adapter, captures, {
+		const options: RootOptions = {
 			identifierPrefix: manifest.boundaryId + '-',
 			identifierSeed: manifest.idSeed,
 			signalInstancePrefix: manifest.boundaryId,
+			onUncaughtError: failed,
 			...(signalOwner === undefined ? {} : { signalOwner }),
 			...(initialDocumentSignals === undefined ? {} : { initialDocumentSignals }),
-		});
+		};
+		let root: Root;
+		// A wrapper that the client created has no server output to adopt.
+		if (element.firstChild === null) {
+			root = __createVoidRoot(element, options);
+			root.render(adapter, captures);
+		} else root = __hydrateVoidRoot(element, adapter, captures, options);
 		if (intents !== null) {
 			// A root that failed during hydrateRoot owes nothing; never capture for it.
 			if (hold() !== null) holdHydrationReplays(element, hold);

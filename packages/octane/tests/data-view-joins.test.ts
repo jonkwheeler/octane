@@ -311,6 +311,53 @@ describe('octane/data views with relations', () => {
 		expect(server.log).toEqual(['messages.inbox 0+24']);
 	});
 
+	it.each([
+		{ contract: texts, change: renameUser, requests: 1, why: 'shows no users' },
+		{ contract: inbox, change: renameUser, requests: 2, why: 'shows the author' },
+		{ contract: texts, change: updateInbox, requests: 1, why: 'has no such tag' },
+		{ contract: inbox, change: updateInbox, requests: 2, why: 'has the tag' },
+		{ contract: texts, change: reassign, requests: 2, why: 'shows the message' },
+	])(
+		'sends $requests request(s) for $contract.name when $change.name ends during its first load, as it $why',
+		async ({ contract, change, requests }) => {
+			const transport = vi.fn(chatServer().transport);
+			const held = holdOneReply(transport);
+			const store = createDataStore({ transport: held.transport });
+			held.hold();
+			const view = store.read(contract as typeof texts);
+			view.subscribe(() => {});
+			await held.answered;
+			if (change === renameUser) await store.write(renameUser, { id: 'u0', name: 'Ann' });
+			else if (change === reassign) await store.write(reassign, { id: 'm0', authorId: 'u1' });
+			else await store.write(updateInbox, { id: 'm0', authorId: 'u1', text: 'Hi', sent: 0 });
+			held.release();
+			await vi.waitFor(() => expect(view.getSnapshot().status).toBe('ready'));
+			await quiet();
+			expect(transport.mock.calls.filter(([{ kind }]) => kind === 'read')).toHaveLength(requests);
+			if (requests === 2)
+				expect(view.getSnapshot().value![0]).toMatchObject(
+					change === renameUser ? { author: { name: 'Ann' } } : { authorId: 'u1' },
+				);
+			await store.dispose();
+		},
+	);
+
+	it('loads a view that failed again after a write to another type', async () => {
+		const server = chatServer();
+		let down = true;
+		const store = createDataStore({
+			transport: async (request, signal) =>
+				down ? { ok: false, code: 'down' } : server.transport(request, signal),
+		});
+		const view = store.read(texts);
+		view.subscribe(() => {});
+		await vi.waitFor(() => expect(view.getSnapshot().status).toBe('error'));
+		down = false;
+		await store.write(renameUser, { id: 'u0', name: 'Ann' });
+		await vi.waitFor(() => expect(view.getSnapshot().status).toBe('ready'));
+		await store.dispose();
+	});
+
 	it.each(['prefetch', 'refresh'])('keeps a missing author local on %s', async (load) => {
 		const server = chatServer();
 		const store = createDataStore({ transport: server.transport });
@@ -973,6 +1020,72 @@ describe('octane/data views with relations', () => {
 			edit.release();
 			await dispose();
 		}
+	});
+
+	it('loads the rows again when their author changed while a rename was out', async () => {
+		const server = chatServer();
+		const reply = Promise.withResolvers<void>();
+		const store = createDataStore({
+			transport: async (request, signal) => {
+				const answer = await server.transport(request, signal);
+				if (request.kind === 'write') await reply.promise;
+				return answer;
+			},
+		});
+		const handle = store.read(inbox);
+		await ready(handle);
+		server.log.length = 0;
+		const saved = store.write(renameUser, { id: 'u0', name: 'Mine' });
+		await vi.waitFor(() => expect(server.log).toEqual(['rename u0']));
+		const theirs = { id: 'u0', name: 'Theirs' };
+		server.users.set('u0', theirs);
+		receive(store, [{ put: User, value: { ...theirs } }]);
+		reply.resolve();
+		await saved;
+		await quiet();
+		expect(authors(handle)).toEqual(['Theirs', 'Brook', 'Theirs']);
+		expect(server.log).toEqual(['rename u0', 'messages.inbox 0+24']);
+	});
+
+	it('loads the rows pointing at a record again after an event from before a write to it', async () => {
+		const server = chatServer();
+		const store = createDataStore({ transport: server.transport });
+		const list = store.read({ ...inbox, fresh: Infinity }, undefined);
+		await ready(list);
+		const before = { ...server.users.get('u0')! };
+		await store.write(renameUser, { id: 'u0', name: 'Ada L' });
+		receive(store, [{ put: User, value: before }]);
+		expect(authors(list)).toEqual(['Ada', 'Brook', 'Ada']);
+		await vi.waitFor(() => expect(authors(list)).toEqual(['Ada L', 'Brook', 'Ada L']), {
+			timeout: 5000,
+		});
+	});
+
+	it('shows the author that somebody else put back while the write that changed it was out', async () => {
+		const server = chatServer();
+		const { transport, hold, answered, release } = holdOneReply(server.transport);
+		const store = createDataStore({ transport });
+		const list = store.read({ ...inbox, fresh: Infinity }, undefined);
+		await ready(list);
+		const shown: unknown[] = [];
+		list.subscribe(() => shown.push(authors(list)));
+		hold();
+		const mine = store.write(reassign, { id: 'm0', authorId: 'u1' });
+		await answered;
+		server.reassign('m0', 'u0');
+		const theirs = { id: 'm0', authorId: 'u0', text: 'Text 0', sent: 0 };
+		receive(store, [{ put: Message, value: theirs }]);
+		release();
+		await mine;
+		expect(authors(list)).toEqual(['Brook', 'Brook', 'Ada']);
+		await vi.waitFor(() => expect(authors(list)).toEqual(['Ada', 'Brook', 'Ada']), {
+			timeout: 5000,
+		});
+		for (const step of shown)
+			expect([
+				['Brook', 'Brook', 'Ada'],
+				['Ada', 'Brook', 'Ada'],
+			]).toContainEqual(step);
 	});
 
 	it('shows a record that arrives for a key that pointed at none', async () => {

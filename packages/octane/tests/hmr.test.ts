@@ -740,6 +740,51 @@ describe('hmr — runtime wrapper', () => {
 		}
 	});
 
+	// The helper's file accepts its own edit. Its rendered body redraws at once. A
+	// direct call belongs to the caller, so it shows the edit on the caller's next
+	// render, as a call of a returned-JSX declaration does.
+	it.each([
+		[
+			'a template arrow',
+			(v: number) => `export const show = (l: string) => @{ <i>{'v${v} ' + l}</i> };`,
+		],
+		[
+			'a template declaration',
+			(v: number) => `export function show(l: string) @{ <i>{'v${v} ' + l}</i> }`,
+		],
+		[
+			'a returned-JSX declaration',
+			(v: number) => `export function show(l: string) { return <i>{'v${v} ' + l}</i>; }`,
+		],
+	])('refreshes %s of another file, rendered and called', async (_name, source) => {
+		const load = (version: number) =>
+			compileHmrComponent(source(version), 'show', '/src/helper.tsrx');
+		const show = await load(1);
+		const App = await compileHmrComponent(
+			`import { show } from './helper.tsrx';
+			export function App(props: { label: string }) @{
+				<div>{show}<u>{show(props.label)}</u></div>
+			}`,
+			'App',
+			'/src/App.tsrx',
+			{ './helper.tsrx': { show } },
+		);
+		const texts = () => r.findAll('i').map((el) => el.textContent!.slice(0, 4));
+		const r = mount(App, { label: 'a' });
+		try {
+			expect(texts()).toEqual(['v1 [', 'v1 a']);
+			const updated = await load(2);
+			flushSync(() => {
+				expect((show as any)[HMR].update(updated)).toBe(true);
+			});
+			expect(texts()).toEqual(['v2 [', 'v1 a']);
+			r.update(App, { label: 'b' });
+			expect(texts()).toEqual(['v2 [', 'v2 b']);
+		} finally {
+			r.unmount();
+		}
+	});
+
 	it('refreshes a component in a root that fell back from hydration', async () => {
 		// The server rendered the other arm, a mismatch with no boundary around
 		// it, so the whole root renders on the client, as in React 19, and none
@@ -916,6 +961,49 @@ describe('hmr — runtime wrapper', () => {
 		expect(r.find('.child').textContent).toBe('after:3');
 		r.unmount();
 	});
+
+	// Each has a single root, which its refresh replaces. They all do it in one commit,
+	// in the order in which the file defines them.
+	it.each([
+		['the first one', ['First', 'Second']],
+		['the second one', ['Second', 'First']],
+	])(
+		'refreshes components beside each other, if the file defines %s first',
+		async (_name, order) => {
+			const source = (text: string) => `
+			import { useState } from 'octane';
+			export function First() @{
+				const [count, setCount] = useState(0);
+				<p onClick={() => setCount(count + 1)}>{'${text} first ' + count}</p>
+			}
+			export function Second() @{ <b>${text} second</b> }
+		`;
+			const initial = await compileHmrModule(source('old'), order, '/src/Two.tsrx');
+			const updated = await compileHmrModule(source('new'), order, '/src/Two.tsrx');
+			const App = await compileHmrComponent(
+				`
+				import { First, Second } from './Two.tsrx';
+				export function App() @{ <main><First /><Second /><First /></main> }
+			`,
+				'App',
+				'/src/App.tsrx',
+				{ './Two.tsrx': initial },
+			);
+			const r = mount(App);
+			r.click('p');
+			expect(r.find('main').textContent).toBe('old first 1old secondold first 0');
+
+			flushSync(() => {
+				for (const name of order) {
+					expect((initial[name] as any)[HMR].update(updated[name])).toBe(true);
+				}
+			});
+			expect(r.find('main').textContent).toBe('new first 1new secondnew first 0');
+			r.click('p');
+			expect(r.find('main').textContent).toBe('new first 2new secondnew first 0');
+			r.unmount();
+		},
+	);
 
 	it('keeps a refreshed child hidden until its Activity reveals', async () => {
 		const initialChild = await compileHmrComponent(

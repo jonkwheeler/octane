@@ -868,9 +868,8 @@ export interface OffscreenCapture {
 
 // A target has one effective ref binding; array refs remain one composite value.
 // If render-phase replays queue several identities for the same target, the last
-// canceled attach is the manifest's current ref and therefore the only one the
-// hide walk can attempt to detach.
-export type UncommittedRefAttaches = Map<Element | FragmentInstance, any>;
+// canceled attach is the manifest's current ref.
+export type UncommittedRefAttaches = WeakMap<Element | FragmentInstance, any>;
 
 export interface HydrateSlot {
 	__kind: 'hydrateBlockSlot';
@@ -1042,6 +1041,8 @@ export interface ChildSlot {
 }
 
 export interface TrySlot {
+	/** Shows an error of the boundary's content in its @catch. */
+	fail: TryHandler;
 	/** Only an initial hydrated primary discarded by suspension needs transfer. */
 	retrySignalOwners?: SignalRetryOwners | undefined;
 	__kind: 'trySlotSlot';
@@ -1141,8 +1142,18 @@ export interface TrySlot {
 	next: SlotNext | null;
 }
 
-/** DOM handlers return their own surviving catch block; external bridges return void. */
-export type TryHandler = (err: any) => Block | null | void;
+/** The kind of render that threw. Without one, the error comes from an effect or a ref. */
+export type FailedMode = 'urgent' | 'transition' | undefined;
+/**
+ * DOM handlers return their own surviving catch block, or null if they report the error
+ * themselves; external bridges return void.
+ * `late`: the error of a cleanup that ran after its content had left. `false`: nobody can show it.
+ */
+export type TryHandler = (
+	err: any,
+	mode?: FailedMode,
+	late?: boolean,
+) => Block | null | void | false;
 
 export interface ActivitySlot {
 	__kind: 'activityBlockSlot';

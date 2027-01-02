@@ -29,7 +29,7 @@ declare const __OCTANE_PROFILE_ENABLED__: boolean;
 
 interface NativeReadRefHost {
 	/** Reuse current ref manifests after a superseding root commits. */
-	replayRefs(capture: object, owner: PublicationOwner): boolean;
+	replayRefs(capture: object, owner: PublicationOwner): void;
 	refDisposed(entry: object): boolean;
 }
 
@@ -40,7 +40,7 @@ export interface NativeReadRefTracker {
 	deferredRefEntries(owner: PublicationOwner): ReadonlyMap<object, object> | undefined;
 	clear(owner: PublicationOwner): void;
 	prune(owner: PublicationOwner): void;
-	replay(capture: object, owner: PublicationOwner): boolean;
+	replay(capture: object, owner: PublicationOwner): void;
 }
 
 export function createNativeReadRefTracker(host: NativeReadRefHost): NativeReadRefTracker {
@@ -252,6 +252,8 @@ interface UnpublishedRef {
 export interface NativeReadPublications {
 	stampPublication(owner: PublicationOwner, queues: readonly (readonly object[])[]): void;
 	stampQueuedPublication(owner: PublicationOwner, entry: object): void;
+	/** Keeps the owner's publication current after its generation has changed. */
+	renumberPublication(owner: PublicationOwner): void;
 	publicationCurrent(entry: object): boolean;
 	deferRef(entry: object, target: object, ref: unknown): void;
 	unpublishedRef(target: object, ref: unknown): boolean;
@@ -259,7 +261,7 @@ export interface NativeReadPublications {
 	deferredRefEntries(owner: PublicationOwner): ReadonlyMap<object, object> | undefined;
 	clearDeferredRefs(owner: PublicationOwner): void;
 	pruneDeferredRefs(owner: PublicationOwner): void;
-	replayDeferredRefs(capture: object, owner: PublicationOwner): boolean;
+	replayDeferredRefs(capture: object, owner: PublicationOwner): void;
 }
 
 /**
@@ -276,13 +278,19 @@ export function createNativeReadPublications(
 
 	return {
 		stampPublication(owner, queues) {
-			const publication: Publication = { owner, generation: owner.generation };
-			ownerPublications.set(owner, publication);
+			let publication = ownerPublications.get(owner);
+			// The commit that this one may run in has to stay current with it.
+			if (publication === undefined || publication.generation !== owner.generation)
+				ownerPublications.set(owner, (publication = { owner, generation: owner.generation }));
 			for (const queue of queues) for (const entry of queue) publications.set(entry, publication);
 		},
 		stampQueuedPublication(owner, entry) {
 			const publication = ownerPublications.get(owner);
 			if (publication !== undefined) publications.set(entry, publication);
+		},
+		renumberPublication(owner) {
+			const publication = ownerPublications.get(owner);
+			if (publication !== undefined) publication.generation = owner.generation;
 		},
 		publicationCurrent(entry) {
 			const publication = publications.get(entry);
@@ -313,7 +321,7 @@ export function createNativeReadPublications(
 			refs?.prune(owner);
 		},
 		replayDeferredRefs(capture, owner) {
-			return refs !== null && refs.replay(capture, owner);
+			refs?.replay(capture, owner);
 		},
 	};
 }

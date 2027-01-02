@@ -55,6 +55,7 @@ import {
 	REF_ATTACH_DRIVER,
 	NATIVE_READ_DRIVER,
 	DEOPT_REF_DETACH,
+	CONTEXT_CATCH,
 	MEMO_BAIL,
 	installMemoBail,
 	bagRecord,
@@ -164,8 +165,10 @@ import {
 import { hostElementBody, hostStringTagBody, journalRootChildShape } from './deopt.js';
 import { forEachSubtreeChild } from './activity.js';
 import { queuedStyleScope } from './host-props.js';
-import { type ForSlot, removeRange } from './lists.js';
+import { type ForSlot, lastBefore, removeRange } from './lists.js';
 import {
+	atCommit,
+	boundPassthroughSlot,
 	BAG_QUEUED,
 	BAG_SIZE,
 	BINDING_BAG_ARITY,
@@ -180,11 +183,12 @@ import {
 	usesFrontier,
 	queueSlotDeletion,
 	placeAtCommit,
+	markerPending,
 	queueRootDeletion,
 	setSlotBound,
 } from './commit.js';
 import { getFirstChild, getNextSibling } from './templates.js';
-import { installRootSuspense } from '../rollback-flag.js';
+import { ROOT_SUSPENSE, installRootSuspense } from '../rollback-flag.js';
 
 declare const __OCTANE_PROFILE_ENABLED__: boolean;
 
@@ -339,21 +343,40 @@ export function childrenAsBody(children: unknown): ComponentBody {
 	};
 }
 
+// Run a boundary's children in its body's own block, as a root runs its component.
+// A function that is not a compiled children body, such as the page an integration
+// passes to its root boundary, may return what it renders. Only a block that runs
+// one gets the handler for that, so a compiled `@try` does not retain it.
+// Nothing to show is `undefined` there: that removes content the function returned
+// before, but keeps what it drew itself, as in `{ Page(props, scope); return null; }`.
+function runBoundaryChildren(children: unknown, scope: Scope, extra?: unknown): unknown {
+	scope.block.outputHandler = renderReturnedValue;
+	const out: unknown = childrenAsBody(children)(undefined, scope, extra);
+	return out == null || out === false || out === '' ? undefined : out;
+}
+
+/** {@link runBoundaryChildren} for a body that still has work to do after its children. */
+export function renderBoundaryChildren(children: unknown, scope: Scope, extra: unknown): void {
+	const block = scope.block;
+	const out = runBoundaryChildren(children, scope, extra);
+	block.outputHandler = null;
+	if (out !== undefined || (scope.slots[0] as any)?.returnedOutput === true)
+		renderReturnedValue(block, out ?? null);
+}
+
 // A JSX boundary's children are its try body's only input. Like a compiled
 // `@try`, keep one body identity and carry that input in the env tuple: a
 // boundary that re-renders itself with unchanged children then retries its
 // retained attempt and signal owners, instead of restarting it as new inputs.
-const descriptorChildrenTryBody: ComponentBody = (_props, scope, env) => {
-	childSlot(scope, 0, scope.block.parentNode, (env as [unknown])[0], scope.block.endMarker);
-};
+const childrenTryBody: ComponentBody = (_props, scope, env) =>
+	runBoundaryChildren((env as [unknown])[0], scope);
 
 // Descriptor children remain inspectable values, but a scoped JSX descriptor
 // resolves them only after its represented boundary enters its try body. Reading
 // the accessor while constructing that body would move throws and suspension
 // outside the boundary, recreating the eager-JSX ownership bug.
-const scopedChildrenTryBody: ComponentBody = (_props, scope, env) => {
-	childrenAsBody((env as [{ children: unknown }])[0].children)(undefined, scope, undefined);
-};
+const scopedChildrenTryBody: ComponentBody = (_props, scope, env) =>
+	runBoundaryChildren((env as [{ children: unknown }])[0].children, scope);
 
 export function childrenTryBlock(
 	scope: Scope,
@@ -368,10 +391,10 @@ export function childrenTryBlock(
 	if (SCOPED_ELEMENT_PROPS.has(props)) {
 		body = scopedChildrenTryBody;
 		env = [props];
-	} else if (typeof props.children === 'function') {
+	} else if (isChildrenBlock(props.children)) {
 		body = props.children as ComponentBody;
 	} else {
-		body = descriptorChildrenTryBody;
+		body = childrenTryBody;
 		env = [props.children];
 	}
 	return tryBlockImpl(
@@ -435,7 +458,8 @@ function clearHmrRange(block: Block): void {
 		const rangeEnd = document.createComment('/hmr');
 		if (staged) {
 			placeAtCommit(parent, rangeStart, start);
-			placeAtCommit(parent, rangeEnd, getNextSibling(start));
+			// Not before its neighbour: this commit may remove that one first.
+			placeAtCommit(parent, rangeEnd, start);
 			queueRootDeletion(null, start, start);
 		} else {
 			parent.insertBefore(rangeStart, start);
@@ -1192,6 +1216,7 @@ export function componentSlotImpl(
 			};
 			parentScope.slots[slotKey] = state;
 			registerSlot(parentScope, state);
+			if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
 		}
 		const nextKey = key === undefined ? NO_KEY : '' + key;
 		const keyChanged = nextKey !== state.prevKey;
@@ -1335,7 +1360,7 @@ export function componentSlotImpl(
 					} finally {
 						const last = state.anchor ? state.anchor.previousSibling : domParent.lastChild;
 						if (last !== null && last !== before) {
-							b.startMarker = last;
+							b.startMarker = ROOT_SUSPENSE && !b.mounted ? singleRootStart(before, last) : last;
 							b.endMarker = last;
 						}
 					}
@@ -1395,7 +1420,9 @@ export function componentSlotImpl(
 					journalRootProperty(state.block, 'props', state.block.props);
 				state.block.props = renderProps;
 			}
-			if (
+			if (ROOT_SUSPENSE && state.singleRoot && state.block.startMarker === null)
+				renderSuspendedRoot(parentBlock, state, state.block);
+			else if (
 				!TRANSITION_ROOT_DRIVER ||
 				!SLICE_ACTIVE ||
 				!TRANSITION_ROOT_DRIVER.deferIfYielded(state.block)
@@ -1417,6 +1444,64 @@ export function componentSlotImpl(
 	}
 }
 
+/** A single root that hasn't recorded its content, and the node before it. */
+interface SingleRootContent {
+	block: Block;
+	before: Node | null;
+}
+
+/**
+ * Render a single root whose first render suspended before it had content, and
+ * record the content on its Block, as a first render does: nothing else takes
+ * that content out again. Over committed DOM the content lands at commit, so
+ * the two steps that record it are queued right around it. A neighbor can land
+ * in the same commit, in the order of the queue, so like one that is new this
+ * component is not put off to a later slice.
+ */
+function renderSuspendedRoot(parentBlock: Block, state: CompSlot, block: Block): void {
+	const ops = usesFrontier(block, block.parentNode) ? ROOT_RENDER_TRANSACTION!.ops : null;
+	if (ops === null) {
+		// If this render is dropped, the Block has no content again.
+		journalRootProperty(block, 'startMarker', block.startMarker);
+		journalRootProperty(block, 'endMarker', block.endMarker);
+		if (
+			TRANSITION_ROOT_DRIVER &&
+			SLICE_ACTIVE &&
+			deferSingleRootSlot(parentBlock, block.parentNode, state, block)
+		)
+			return;
+	}
+	const root: SingleRootContent = { block, before: null };
+	if (ops === null) noteSingleRootPlace(root);
+	else ops.push(noteSingleRootPlace, root);
+	try {
+		renderBlock(block);
+	} finally {
+		if (ops === null) recordSingleRoot(root);
+		else ops.push(recordSingleRoot, root);
+	}
+}
+
+function noteSingleRootPlace(root: SingleRootContent): void {
+	root.before = lastBefore(root.block.parentNode, root.block.endMarker);
+}
+
+function recordSingleRoot({ block, before }: SingleRootContent): void {
+	const last = lastBefore(block.parentNode, block.endMarker);
+	if (block.disposed || block.startMarker !== null || last === null || last === before) return;
+	block.startMarker = singleRootStart(before, last);
+	block.endMarker = last;
+}
+
+/**
+ * The start of the content a single root added between `before` and `last`:
+ * its one element, or the pair around a branch that suspended inside its own.
+ */
+export function singleRootStart(before: Node | null, last: Node): Node {
+	if (last.nodeType !== 8) return last;
+	return (before === null ? last.parentNode!.firstChild : before.nextSibling)!;
+}
+
 // Out-of-line helper so componentSlotImpl stays compact on the non-sliced fast path.
 function deferSingleRootSlot(
 	parentBlock: Block,
@@ -1425,13 +1510,27 @@ function deferSingleRootSlot(
 	b: Block,
 ): boolean {
 	if (hydrating) return false;
-	if (state.anchor !== null && state.anchor.parentNode === null)
-		return TRANSITION_ROOT_DRIVER!.deferIfYielded(b);
+	// A detached row or arm lands by its root: put off, a render that suspends would leave none.
+	if (state.anchor !== null && state.anchor.parentNode === null) return false;
 	if (usesFrontier(parentBlock, domParent) || !TRANSITION_ROOT_DRIVER!.checkYield()) return false;
 	const tmp = document.createComment('');
 	domParent.insertBefore(tmp, state.anchor);
 	journalUndo(() => tmp.remove());
 	b.endMarker = tmp;
+	// A render that waits for data has added nothing: `tmp` keeps its place, as the end of a pair.
+	const hold = (): void => {
+		const start = document.createComment('');
+		tmp.parentNode!.insertBefore(start, tmp);
+		journalUndo(() => start.remove());
+		replaceSharedBlockBoundary(b.parentBlock, tmp, tmp, start, tmp);
+		b.startMarker = start;
+	};
+	// Without content: the place can be gone, such as when a component unmounts the page.
+	const settle = (): void => {
+		if (b.disposed || b.endMarker !== tmp) tmp.remove();
+		else if (tmp.parentNode !== null) hold();
+		else b.endMarker = state.anchor;
+	};
 	const mode = CURRENT_BLOCK?.currentRenderMode ?? 'transition';
 	const deferred = CURRENT_BLOCK?.currentRenderDeferred ?? false;
 	TRANSITION_ROOT_DRIVER!.defer(
@@ -1447,22 +1546,24 @@ function deferSingleRootSlot(
 				renderBlock(b);
 			} finally {
 				const last = tmp.previousSibling;
-				tmp.remove();
 				if (last !== null && last !== beforeMount) {
+					tmp.remove();
 					// A self-marked parent, such as a keyed row whose only child is
 					// this component, took `tmp` as its boundary at mount.
-					replaceSharedBlockBoundary(b.parentBlock, tmp, tmp, last, last);
-					b.startMarker = last;
+					replaceSharedBlockBoundary(
+						b.parentBlock,
+						tmp,
+						tmp,
+						ROOT_SUSPENSE ? singleRootStart(beforeMount, last) : last,
+						last,
+					);
+					b.startMarker = ROOT_SUSPENSE ? singleRootStart(beforeMount, last) : last;
 					b.endMarker = last;
-				} else if (b.endMarker === tmp) {
-					b.endMarker = state.anchor;
-				}
+				} else settle();
 			}
 		},
-		() => {
-			tmp.remove();
-			if (!b.disposed && b.endMarker === tmp) b.endMarker = state.anchor;
-		},
+		// A component before this one waits: a later render fills the place.
+		settle,
 	);
 	return true;
 }
@@ -1890,18 +1991,36 @@ export function clearChildContent(state: ChildSlot): void {
 						? state.end
 						: (first?.nextSibling ?? null);
 			if (first === after) first = null;
-			const last =
+			let last: Node | null =
 				first === null ? null : after === null ? parent.lastChild : after.previousSibling;
 			const oldBlock = state.block;
 			const oldList = state.forSlot;
 			const oldHost = state.hostNode;
+			// What an earlier pass of this render built waits in the slot's fragment,
+			// next to what that pass or this one built in its place.
+			const host = state.text ?? oldHost;
+			const from = host ?? (oldBlock ?? oldList?.head ?? oldList?.emptyBlock)?.startMarker;
+			const to = host ?? (oldBlock ?? oldList?.tail ?? oldList?.emptyBlock)?.endMarker;
+			if (from != null && state.next?.tx === transaction && from.parentNode === state.next.frag) {
+				first = from === state.start ? getNextSibling(from) : from;
+				last = to === state.end ? state.end!.previousSibling : to!;
+				if (last === from && first !== from) first = last = null;
+			}
 			if (oldBlock !== null) queueSlotDeletion(state, oldBlock, first, last);
 			else if (oldList !== null) {
 				for (let item = oldList.head; item !== null; item = item.nextSibling) {
 					retireRootBlock(item);
 				}
 				if (oldList.emptyBlock !== null) retireRootBlock(oldList.emptyBlock);
-				slotNext(state).out.push(oldList, first, last);
+				// Its rows of this render land with its own commit entry, or with the
+				// upgrade of its host, which also puts its markers in.
+				if (oldList.next?.tx === transaction || markerPending(oldList.end))
+					queueRootDeletion(
+						oldList,
+						state.ownerHost !== null ? oldList.start : (from ?? null),
+						state.ownerHost !== null ? oldList.end : (to ?? null),
+					);
+				else slotNext(state).out.push(oldList, first, last);
 			} else
 				slotNext(state).out.push(
 					oldHost === null || !DEOPT_REF_DETACH ? null : () => DEOPT_REF_DETACH!(oldHost, null),
@@ -2071,7 +2190,10 @@ function settleCtxReads(block: Block): void {
  * itself never re-runs, matching React's `['App','Consumer']` (no 'Indirection').
  */
 function refreshContext(root: Block, self: boolean): void {
+	// Content that is gone now, because a reader in it failed.
+	let left: Block | null = null;
 	function visit(block: Block): void {
+		if (left !== null) return;
 		// A block whose dep maps were verified at the current context epoch holds no
 		// stale entry: its own direct read cannot have changed, and for a memo/armed
 		// block no DESCENDANT dep changed either. Non-memo intermediates carry no
@@ -2083,7 +2205,8 @@ function refreshContext(root: Block, self: boolean): void {
 			// own subtree top-down, so nested consumers below it are reached normally.
 			if (typeof __OCTANE_PROFILE_ENABLED__ !== 'undefined' && __OCTANE_PROFILE_ENABLED__)
 				__profileSchedule(block, 'context');
-			renderBlock(block);
+			if (CONTEXT_CATCH) left = CONTEXT_CATCH(block, root);
+			else renderBlock(block);
 		} else if ((block.body as any)?.__memo === true || block.$$implicitBail === true) {
 			// A memo'd (or implicit-bail-armed) pure indirection: its $$ctxReads is
 			// stamped, so prune to subtrees that actually hold a changed-context consumer.
@@ -2103,6 +2226,7 @@ function refreshContext(root: Block, self: boolean): void {
 			if (!verified) block.$$ctxDepsEpoch = EPOCH_CELL.value;
 			forEachSubtreeChild(block, visitScope, false);
 		}
+		if (left === block) left = null;
 	}
 	function visitScope(scope: Scope): void {
 		if (scope.block === scope) {
