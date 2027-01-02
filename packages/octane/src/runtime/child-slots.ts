@@ -142,6 +142,7 @@ import {
 	usesFrontier,
 	placeAtCommit,
 	atCommit,
+	boundPassthroughSlot,
 	placeHydratedText,
 	queueRootDeletion,
 	setSlotBound,
@@ -796,13 +797,6 @@ export function childSlot(
 			rootShapeChanged = true;
 		}
 	}
-	if (
-		state === undefined &&
-		hydration !== null &&
-		!hydrationTransparent &&
-		parentBlock === hydration.rootBlock
-	)
-		ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 	// This call adopted the server's `<!--[-->…<!--]-->` pair as the slot's range,
 	// or is the first render of a slot lent its list item's or returning
 	// component's range.
@@ -839,6 +833,13 @@ export function childSlot(
 			slotKey === 0 &&
 			anchor === parentBlock.endMarker &&
 			bordersOutput(parentBlock);
+		if (
+			!returned &&
+			hydration !== null &&
+			!hydrationTransparent &&
+			parentBlock === hydration.rootBlock
+		)
+			ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 		if (hydrationTransparent) {
 			// The selected hydration container begins below this logical return
 			// slot. Keep its lifecycle/block, but leave the server cursor and ranges
@@ -946,6 +947,7 @@ export function childSlot(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
 		// A host's first component child (an only-child hole leaving text, say)
 		// builds off-document under a committed Block, as a replacement does. An
 		// upgraded host adopts the children it has instead.
@@ -1180,7 +1182,9 @@ export function childSlot(
 							pending.follows = true;
 						}
 						if (node !== null) {
-							const frag = slotFrontier(state, parentBlock, parent ?? domParent, anchor ?? null);
+							// A borrowed slot has all of its parent, and the anchor leaves with it.
+							const before = state.borrowed ? null : (anchor ?? null);
+							const frag = slotFrontier(state, parentBlock, parent ?? domParent, before);
 							frag.appendChild(node);
 						}
 					} else if (parent !== null) {
