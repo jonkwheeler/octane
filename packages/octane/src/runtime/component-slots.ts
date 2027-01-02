@@ -166,6 +166,8 @@ import { forEachSubtreeChild } from './activity.js';
 import { queuedStyleScope } from './host-props.js';
 import { type ForSlot, lastBefore, removeRange } from './lists.js';
 import {
+	atCommit,
+	boundPassthroughSlot,
 	BAG_QUEUED,
 	BAG_SIZE,
 	BINDING_BAG_ARITY,
@@ -1192,6 +1194,7 @@ export function componentSlotImpl(
 			};
 			parentScope.slots[slotKey] = state;
 			registerSlot(parentScope, state);
+			if (hydrationTransparent) atCommit(boundPassthroughSlot, [state, parentBlock, domParent]);
 		}
 		const nextKey = key === undefined ? NO_KEY : '' + key;
 		const keyChanged = nextKey !== state.prevKey;

@@ -511,6 +511,51 @@ export function BoundaryKeyedPageClient(props: { page: string; content: CleanupC
 
 BoundaryKeyedPageClient[HYDRATION_RANGE_BOUNDARY] = 'passthrough';
 
+export interface SwitchedPageProps {
+	page: string;
+	shown: boolean;
+	shape: 'returned' | 'hole' | 'suspense' | 'unkeyed';
+}
+
+function SwitchedPage(props: { shown: boolean }) {
+	return props.shown
+		? createElement(BoundaryHost, {}, createElement(Interactive))
+		: createElement('p', {}, 'hidden');
+}
+
+// What the component around the page shows changes, and so does that component's `key`.
+export function BoundarySwitchedPageClient({ page, shown, shape }: SwitchedPageProps) {
+	const content =
+		shape === 'hole' || shape === 'unkeyed'
+			? SwitchedPage({ shown })
+			: createElement(SwitchedPage, { shown });
+	if (shape === 'unkeyed') return createElement(Passthrough, {}, content);
+	return createElement(
+		Passthrough,
+		{},
+		createElement(
+			Children,
+			{ key: page },
+			shape === 'suspense'
+				? createElement(Suspense as ComponentBody<BoundaryConfig>, { fallback: 'loading' }, content)
+				: content,
+		),
+	);
+}
+
+BoundarySwitchedPageClient[HYDRATION_RANGE_BOUNDARY] = 'passthrough';
+
+export function BoundaryEmptySiblingClient(props: { shown: boolean }) {
+	return createElement(
+		Passthrough,
+		{},
+		props.shown ? createElement(Children) : null,
+		createElement(BoundaryHost, {}, createElement(Interactive)),
+	);
+}
+
+BoundaryEmptySiblingClient[HYDRATION_RANGE_BOUNDARY] = 'passthrough';
+
 interface HydratedCleanupProps extends CleanupProps {
 	/** What the layout effect of each message has seen. */
 	shown: string[];

@@ -591,6 +591,30 @@ export function discardMarker(node: Node): void {
 	else (node as ChildNode).remove();
 }
 
+/**
+ * At commit, lend `slot` and its Block the nearest pair around them in
+ * `parent`. A render that hydrates above the server's ranges makes them without
+ * comments (passthroughRanges), except for a list. Without a pair around it,
+ * the slot has all of `parent`.
+ */
+export function boundPassthroughSlot([slot, range, parent]: [
+	slot: { start: Node | null; end: Node | null; block: Block | null },
+	range: Block | null,
+	parent: Node,
+]): void {
+	if (slot.start !== null) return;
+	while (range !== null && (range.startMarker == null || range.endMarker?.parentNode !== parent))
+		range = range.parentBlock;
+	if (range === null) return;
+	slot.start = range.startMarker;
+	slot.end = range.endMarker;
+	const block = slot.block;
+	if (block === null) return;
+	block.startMarker = range.startMarker;
+	block.endMarker = range.endMarker;
+	block.exclusiveMarkers = true;
+}
+
 /** The node after `node` in the server DOM, for a marker still to be placed too (markerPosition). */
 export function nodeAfter(node: Node): Node | null {
 	return markerPending(node) ? markerPosition(node) : getNextSibling(node);
