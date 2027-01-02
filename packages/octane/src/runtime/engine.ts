@@ -344,7 +344,6 @@ import {
 	findCatchPlace,
 	findTryHandler,
 	handleRenderError,
-	markContentSpent,
 } from './suspense.js';
 import {
 	RETAINED_SIGNAL_OWNERS,
@@ -2875,14 +2874,13 @@ function captureDrainError(
 	block: Block,
 	err: unknown,
 	pendingError: { err: any; all: any[] } | null,
-	updated = block,
 ): {
 	pendingError: { err: any; all: any[] } | null;
 	uncaughtRoot: Block | null;
 	uncaught: unknown;
 } {
 	try {
-		handleStepError(block, err, updated);
+		handleStepError(block, err);
 		return { pendingError, uncaughtRoot: null, uncaught: undefined };
 	} catch (unhandled) {
 		const transaction = block.idState.renderOwner?.transaction;
@@ -2928,8 +2926,8 @@ function teardownUncaughtRoot(uncaughtRoot: Block, uncaught: unknown): void {
 let resumePendingError: { err: any; all: any[] } | null = null;
 let resumeUncaught: unknown;
 
-function onResumePausedError(block: Block, err: unknown, updated: Block): Block | null {
-	const r = captureDrainError(block, err, resumePendingError, updated);
+function onResumePausedError(block: Block, err: unknown): Block | null {
+	const r = captureDrainError(block, err, resumePendingError);
 	resumePendingError = r.pendingError;
 	resumeUncaught = r.uncaught;
 	return r.uncaughtRoot;
@@ -6500,7 +6498,6 @@ function useTransitionImpl(
 		// A dropped render hasn't shown it. Without a @catch, the root reports it.
 		if (findTryHandler(block) !== null) journalRootProperty(s, 'error', s.error);
 		s.error = undefined;
-		if (CATCH_ARM_ENABLED) markContentSpent(block);
 		throw failed.value;
 	}
 	return [s.isPending, s.start];

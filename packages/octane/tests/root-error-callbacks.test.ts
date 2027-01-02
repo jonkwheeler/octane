@@ -1820,7 +1820,7 @@ describe('root error callbacks — onCaughtError / onUncaughtError', () => {
 				expect(visibleText(container)).toBe('beside|content|ready');
 				await act(() => flushSync(() => api.fail()));
 				expect(onCatchRender).toHaveBeenCalledTimes(1);
-				expect(onUncaughtError.mock.calls).toEqual([[error]]);
+				expect(onUncaughtError.mock.calls).toEqual([[new Error('catch-boom')], [error]]);
 			} finally {
 				root.unmount();
 			}

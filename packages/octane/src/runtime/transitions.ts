@@ -2224,7 +2224,7 @@ function abortPausedEntry(
 }
 
 export function resumePausedTransitions(
-	onError: (block: Block, err: unknown, updated: Block) => Block | null,
+	onError: (block: Block, err: unknown) => Block | null,
 	onTeardown: (root: Block) => void,
 ): boolean {
 	while (PAUSED_TRANSITIONS !== null && PAUSED_TRANSITIONS.size !== 0) {
@@ -2270,9 +2270,7 @@ export function resumePausedTransitions(
 			discardSliceTasks(SLICE_UNWIND, 0, suspense);
 			discardSliceTasks(paused.work, 0, suspense);
 			// As in drainQueue, an error that leaves a whole @try is for those around it.
-			const { failedFrom, origin, subtreeRoot } = paused;
-			const updated = subtreeRoot.rare?.trySlot ? subtreeRoot.parentBlock! : origin;
-			uncaughtRoot = onError(failedFrom, err, updated);
+			uncaughtRoot = onError(paused.failedFrom, err);
 		} finally {
 			const bailedBlocks = SLICE_BAILED_BLOCKS;
 			const contextMutated = paused.contextMutated || EPOCH_CELL.value !== sliceStartCtxEpoch;

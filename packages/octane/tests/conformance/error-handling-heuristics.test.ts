@@ -21,7 +21,12 @@ import {
 	PartsInTwoHiddenTabs,
 	PartsInCaughtTry,
 	PartsInPanel,
+	PartsInPanelAndOne,
 	PartsInTwoCatches,
+	SaveAndParts,
+	SaveInTry,
+	SaveInTwoTries,
+	UndefinedAndOne,
 } from './_fixtures/error-handling-heuristics.tsrx';
 
 // Ports of ReactIncrementalErrorHandling-test.internal.js (React 19.2.7)
@@ -76,24 +81,17 @@ describe('nearest HANDLING boundary selection', () => {
 	});
 
 	// Per ReactIncrementalErrorHandling-test.internal.js:756/:712 — when the
-	// rethrowing boundary is the LAST one, nothing handles the error: no
-	// fallback commits and the boundary's content is fully torn down
-	// (`expect(ReactNoop.getChildrenAsJSX()).toEqual(null)`). Octane reports the
-	// escaped error via console.error from the mount-time catch-arm failure
-	// path (switchToCatch) rather than rethrowing to the caller — the routing
-	// outcome (no content, no fallback, error surfaced) is what's asserted.
-	it('tears down the boundary content when a rethrown error escapes all boundaries', () => {
-		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+	// rethrowing boundary is the LAST one, nothing handles the error: it reaches
+	// the caller, and the root is empty
+	// (`expect(ReactNoop.getChildrenAsJSX()).toEqual(null)`).
+	it('removes the root when a rethrown error escapes all boundaries', () => {
+		const container = document.body.appendChild(document.createElement('div'));
 		const log = createLog();
-		const r = mount(RethrowingOnlyBoundary, { log: log.push });
-		// Neither the try body nor any catch content committed.
-		expect(r.findAll('.never')).toHaveLength(0);
-		expect(r.find('.app').children).toHaveLength(0);
-		// The escaped error was surfaced (octane: console.error with the error).
-		expect(consoleError).toHaveBeenCalled();
-		const reported = consoleError.mock.calls.flat();
-		expect(reported.some((a) => a instanceof Error && a.message === 'Hello')).toBe(true);
-		r.unmount();
+		const root = createRoot(container);
+		expect(() => root.render(RethrowingOnlyBoundary, { log: log.push })).toThrow('Hello');
+		expect(container.innerHTML).toBe('');
+		root.unmount();
+		container.remove();
 	});
 });
 
@@ -417,7 +415,10 @@ describe('aborted off-screen (WIP) render is discarded', () => {
 // error in there belongs to the boundaries around the part that threw, as in
 // React 19.2.7, and not to those around the part that was updated.
 describe('an update in one part of the page, an error in another', () => {
-	type Setters = Record<'updated' | 'failing' | 'slow' | 'slowInside', (v: unknown) => void>;
+	type Setters = Record<
+		'updated' | 'failing' | 'slow' | 'slowInside' | 'last' | 'save',
+		(v: unknown) => void
+	>;
 	function mountParts(Page: ComponentBody<any>, props = {}) {
 		const container = document.body.appendChild(document.createElement('div'));
 		const caught: string[] = [];
@@ -489,7 +490,7 @@ describe('an update in one part of the page, an error in another', () => {
 		startTransition(() => updateAndFail(set));
 		await vi.waitFor(() => expect(caught).toEqual(['failed']));
 		expect(container.querySelector('.around')?.textContent).toContain('around caught failed');
-		expect(uncaught).toEqual([]);
+		expect({ caught, uncaught }).toEqual({ caught: ['failed'], uncaught: [] });
 		unmount();
 	});
 
@@ -579,6 +580,111 @@ describe('an update in one part of the page, an error in another', () => {
 			unmount();
 		},
 	);
+
+	it('gives only that error to it, wherever a step of the transition ends', async () => {
+		for (let end = 1, looks = 1; end <= looks; end++) {
+			const { caught, uncaught, set, unmount } = mountParts(PartsInTwoCatches, { nearFails: true });
+			flushSync(() => set.failing(never()));
+			let now = 0;
+			looks = 0;
+			vi.spyOn(performance, 'now').mockImplementation(() => (now += ++looks === end ? 10 : 0));
+			await act(async () => startTransition(() => updateAndFail(set)));
+			vi.restoreAllMocks();
+			expect({ end, caught, uncaught }).toEqual({ end, caught: ['fallback failed'], uncaught: [] });
+			unmount();
+		}
+	});
+
+	it('reports an error once if another part of its transition waits', async () => {
+		const { container, caught, uncaught, set, unmount } = mountParts(PartsInPanelAndOne);
+		flushSync(() => set.failing(never()));
+		let load!: (value: string) => void;
+		await act(async () =>
+			startTransition(() => {
+				set.failing(new Error('failed'));
+				set.last(new Promise((resolve) => (load = resolve)));
+			}),
+		);
+		expect(caught).toEqual([]);
+		await act(async () => load('ready'));
+		expect(container.textContent).toContain('panel caught failed');
+		expect(container.textContent).toContain('last ready');
+		expect({ caught, uncaught }).toEqual({ caught: ['failed'], uncaught: [] });
+		unmount();
+	});
+
+	it('reports `throw undefined` once if another part of its transition waits', async () => {
+		const container = document.body.appendChild(document.createElement('div'));
+		const onCaughtError = vi.fn();
+		const set = {} as Setters;
+		const root = createRoot(container, { onCaughtError });
+		flushSync(() => root.render(UndefinedAndOne, { set }));
+		flushSync(() => set.failing(never()));
+		let load!: (value: string) => void;
+		await act(async () =>
+			startTransition(() => {
+				set.failing('undefined');
+				set.last(new Promise((resolve) => (load = resolve)));
+			}),
+		);
+		expect(onCaughtError).not.toHaveBeenCalled();
+		await act(async () => load('ready'));
+		expect(container.textContent).toContain('caught undefined');
+		expect(onCaughtError).toHaveBeenCalledTimes(1);
+		root.unmount();
+		container.remove();
+	});
+	// Only one render throws it, and a root that waits for the @catch drops that render.
+	it('reports the error of an Action whose @catch waits', async () => {
+		let load!: (value: string) => void;
+		const verb = new Promise((resolve) => (load = resolve));
+		const { caught, uncaught, set, unmount } = mountParts(SaveInTry, { verb });
+		await act(async () =>
+			set.save(async () => {
+				throw new Error('not saved');
+			}),
+		);
+		await act(async () => load('caught'));
+		expect({ caught, uncaught }).toEqual({ caught: ['not saved'], uncaught: [] });
+		unmount();
+	});
+
+	it('reports the error of an Action that one @catch throws on to another that waits', async () => {
+		let load!: (value: string) => void;
+		const verb = new Promise((resolve) => (load = resolve));
+		const { caught, uncaught, set, unmount } = mountParts(SaveInTwoTries, { verb });
+		await act(async () =>
+			set.save(async () => {
+				throw new Error('not saved');
+			}),
+		);
+		await act(async () => load('caught'));
+		expect({ caught, uncaught }).toEqual({ caught: ['not saved'], uncaught: [] });
+		unmount();
+	});
+
+	it('reports the error of an Action once more if a render throws it again', async () => {
+		const { caught, uncaught, set, unmount } = mountParts(SaveAndParts);
+		const error = new Error('not saved');
+		await act(async () =>
+			set.save(async () => {
+				throw error;
+			}),
+		);
+		expect(caught).toEqual(['not saved']);
+		flushSync(() => set.failing(never()));
+		let load!: (value: string) => void;
+		await act(async () =>
+			startTransition(() => {
+				set.failing(error);
+				set.last(new Promise((resolve) => (load = resolve)));
+			}),
+		);
+		expect(caught).toEqual(['not saved']);
+		await act(async () => load('ready'));
+		expect({ caught, uncaught }).toEqual({ caught: ['not saved', 'not saved'], uncaught: [] });
+		unmount();
+	});
 });
 
 // ---------------------------------------------------------------------------

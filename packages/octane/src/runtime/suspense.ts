@@ -1461,11 +1461,16 @@ function showWaitingError<S extends TrySlot | ErrorSlot>(
 		const previous = reads;
 		const readsBefore = USE_READS;
 		const waitsBefore = USE_WAITS;
-		inBoundaryRender(state, () => {
-			switchToArm(state, error, false, 'urgent');
-			// Before the commit, whose effects can render something else.
-			reads = readsOfAttempt(readsBefore, waitsBefore);
-		});
+		try {
+			inBoundaryRender(state, () => {
+				switchToArm(state, error, false, 'urgent');
+				// Before the commit, whose effects can render something else.
+				reads = readsOfAttempt(readsBefore, waitsBefore);
+			});
+		} catch (uncaught) {
+			leaveUncaught(state, uncaught, undefined);
+			return;
+		}
 		// A promise that is thrown without use() may be new each time, so it gets only ten tries.
 		tries -= reads < 0 ? 5 : 1;
 		// If it waits in a use() again without more data, each try starts its request anew.
@@ -1520,7 +1525,12 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 	const pending = COMMITTING_OWNER && state.next;
 	const readsBefore = USE_READS;
 	const waitsBefore = USE_WAITS;
-	switchToArm(state, error, false, mode);
+	try {
+		switchToArm(state, error, false, mode);
+	} catch (uncaught) {
+		if (late) logCaughtError(state.parentBlock, error);
+		return leaveUncaught(state, uncaught, mode);
+	}
 	const arm = state.block;
 	// The root waits for the new arm. The commit that is running still has to insert the one before.
 	if (ROOT_SUSPENSE && arm === before) {
@@ -1550,6 +1560,17 @@ function catchBodyError<S extends TrySlot | ErrorSlot>(
 			: arm;
 	if (report === null) return shown;
 	report(shown);
+	return null;
+}
+
+/**
+ * An error no boundary is left for removes the root. A render unwinds to the
+ * caller that does so. An effect, a ref or an Action has no such caller.
+ */
+function leaveUncaught(state: TrySlot | ErrorSlot, error: unknown, mode: FailedMode): null {
+	if (mode !== undefined || CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE))
+		throw error;
+	reportEffectError(state.parentBlock, error, null);
 	return null;
 }
 
@@ -3867,16 +3888,6 @@ function markContentLost(state: TrySlot | ErrorSlot, failure: unknown): void {
 	if (block !== null) block.rare!.contentLost = true;
 }
 
-/** An error that a render of `block` can't throw again. Its content would come back without it. */
-export function markContentSpent(block: Block | null): void {
-	for (; block !== null; block = block.parentBlock) {
-		const rare = block.rare;
-		if (!rare?.tryHandler) continue;
-		rare.contentLost = true;
-		if (rare.trySlot?.catchBody !== null) return;
-	}
-}
-
 let HIDDEN_UPDATES = 0;
 /** Moves when waiting content, in any boundary, gets an update, new inputs or a context value. */
 const updateCount = (): number => HIDDEN_UPDATES + EPOCH_CELL.value;
@@ -4199,8 +4210,6 @@ function switchToCatchInner(state: TrySlot, err: any, reportInline: boolean): vo
 
 // While a boundary takes the error of a failed transition step (handleStepError).
 let FAILED_STEP = false;
-// A fallback passed its error on. The next boundary that takes one clears this.
-let FALLBACK_FAILED = false;
 
 /**
  * Mount `state`'s catch arm for `error`. Its `reset` is the slot's, so the arm
@@ -4210,7 +4219,6 @@ let FALLBACK_FAILED = false;
 function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boolean): void {
 	// Read here, not passed in, so client-only bundles fold the hydration paths.
 	const hydration = hydrating ? CURSOR : null;
-	const again = state.branch === 0;
 	setTryBranch(state, 0);
 	state.err = error;
 	let armParent = state.domParent;
@@ -4244,14 +4252,10 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 	caught.idState = state.idState;
 	if (hydrationStarted && state.passthrough) placePassthroughArm(state, caught);
 	blockRare(caught).leaveHandler = state.fail;
-	const fromFallback = FALLBACK_FAILED;
-	FALLBACK_FAILED = false;
 	// It waits as part of the transition. Nobody sees a hidden one, so that doesn't hold it back.
 	if (FAILED_STEP && !(ACTIVITY_SLOTS_USED && findHiddenActivity(state.parentBlock)))
 		caught.pendingMode = 'transition';
 	state.block = caught;
-	const unwindMark = TRANSITION_ROOT_DRIVER && SLICE_ACTIVE ? sliceUnwindLength() : -1;
-	const nested = CURRENT_BLOCK !== null;
 	let control = false;
 	try {
 		// A client-fresh catch build during hydration must not read the adoption
@@ -4259,17 +4263,6 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 		// (and warn about) another slot's server DOM. Suspend for the subtree.
 		if (hydration !== null && !state.passthrough) hydration.suspend(() => renderBlock(caught));
 		else renderBlock(caught);
-		// The rest of it renders in a later step. Its error counts as it does in this one.
-		if (
-			TRANSITION_ROOT_DRIVER &&
-			unwindMark >= 0 &&
-			SLICE_YIELDED &&
-			sliceUnwindLength() > unwindMark
-		)
-			wrapSliceBoundary(unwindMark, null, null, null, (nextError) => {
-				FALLBACK_FAILED = !nested && !isSuspenseException(nextError);
-				throw nextError;
-			});
 	} catch (nextError) {
 		if (forwardFallbackSuspension(caught, nextError)) return;
 		// Hydration control flow passes through every application boundary.
@@ -4290,33 +4283,15 @@ function mountCatchArm(state: TrySlot | ErrorSlot, error: any, reportInline: boo
 		// rendering into the swept range (stale anchors → NotFoundError, and the
 		// bookkeeping error would REPLACE the original). The rethrow unwinds them;
 		// the outer boundary catches it at its own frame. With NO outer handler the
-		// error must not escape to the render caller: fall through to the
-		// console.error surface below (the boundary's content is already torn
-		// down — no content, no fallback).
+		// error is uncaught: the caller of the render, or leaveUncaught, removes the root.
 		const parent = findTryHandler(state.parentBlock);
-		FALLBACK_FAILED = parent !== null && CURRENT_BLOCK === null;
-		if ((CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE)) && parent !== null)
+		if (parent === null || CURRENT_BLOCK !== null || (TRANSITION_ROOT_DRIVER && SLICE_ACTIVE))
 			throw nextError;
-		if (parent !== null) {
-			const owner = state.parentBlock.idState.renderOwner;
-			const attempt = owner?.generation;
-			try {
-				const outer = parent(nextError, caught.currentRenderMode ?? 'urgent');
-				// If that @catch waits, the root can drop this attempt. The next one reports the error.
-				if (owner?.generation === attempt) reportCaughtError(state.parentBlock, nextError, outer);
-			} finally {
-				// Another renderer may have taken it: no boundary cleared this.
-				FALLBACK_FAILED = false;
-			}
-		}
-		// No boundary is left for the transition, for the retry of a @pending around this one, or
-		// for a render that finds the @catch failed: its caller reports it and removes the root.
-		else if (
-			(FAILED_STEP && fromFallback) ||
-			(nested && (again || (KEEP_FAILED_DRIVER && outermostHiddenTry(state as TrySlot) !== null)))
-		)
-			throw nextError;
-		else console.error('catch body threw, no outer tryBlock:', nextError);
+		const owner = state.parentBlock.idState.renderOwner;
+		const attempt = owner?.generation;
+		const outer = parent(nextError, caught.currentRenderMode ?? 'urgent');
+		// If that @catch waits, the root can drop this attempt. The next one reports the error.
+		if (owner?.generation === attempt) reportCaughtError(state.parentBlock, nextError, outer);
 	} finally {
 		// The arm is new, and a hidden Activity around it may not render again.
 		const hiddenActivity = ACTIVITY_SLOTS_USED ? findHiddenActivity(state.parentBlock) : null;
@@ -4372,18 +4347,13 @@ export function findCatchPlace(block: Block | null): Block | null {
  * it: a fallback that waits or throws goes to the next boundary from here, still
  * as part of the transition.
  */
-export function handleStepError(block: Block, err: unknown, updated = block): void {
+export function handleStepError(block: Block, err: unknown): void {
 	setSliceState(false, false);
-	// No boundary is left for a fallback's error: a @try around the update logs it, the page stays.
-	if (CATCH_ARM_ENABLED && !isSuspenseException(err) && findTryHandler(block) === null) {
-		FALLBACK_FAILED = false;
-		block = updated;
-	}
 	FAILED_STEP = true;
 	try {
 		handleRenderError(block, err, 'transition');
 	} finally {
-		FAILED_STEP = FALLBACK_FAILED = false;
+		FAILED_STEP = false;
 	}
 }
 

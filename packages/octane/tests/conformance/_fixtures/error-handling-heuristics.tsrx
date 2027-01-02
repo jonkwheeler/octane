@@ -364,6 +364,17 @@ export function PartsInPanel(props) @{
 	}
 }
 
+export function PartsInPanelAndOne(props) @{
+	@try {
+		<>
+			<PartsInPanel set={props.set} />
+			<Part set={props.set} name="last" />
+		</>
+	} @pending {
+		<p>{'loading everything'}</p>
+	}
+}
+
 export function PartsInTwoCatches(props) @{
 	@try {
 		@try {
@@ -407,4 +418,65 @@ export function PartsInTwoHiddenTabs(props) @{
 			<Caught name="hidden" err={err} />
 		}
 	</Activity>
+}
+
+function Save(props) @{
+	const [, start] = useTransition();
+	props.set.save = start;
+	<p>{'save'}</p>
+}
+
+export function SaveInTry(props) @{
+	@try {
+		<Save set={props.set} />
+	} @catch (err) {
+		<Caught name="near" err={err} verb={props.verb} />
+	}
+}
+
+function ThrowOn(props) @{
+	throw props.err;
+}
+
+export function SaveInTwoTries(props) @{
+	@try {
+		@try {
+			<Save set={props.set} />
+		} @catch (err) {
+			<ThrowOn err={err} />
+		}
+	} @catch (err) {
+		<Caught name="far" err={err} verb={props.verb} />
+	}
+}
+
+export function SaveAndParts(props) @{
+	<>
+		<SaveInTry set={props.set} />
+		<PartsInPanelAndOne set={props.set} />
+	</>
+}
+
+function ThrowsUndefined(props) @{
+	const [value, setValue] = useState<any>('old');
+	props.set.failing = setValue;
+	if (value === 'undefined') throw undefined;
+	<p>{(value.then ? use(value) : value) as string}</p>
+}
+
+export function UndefinedAndOne(props) @{
+	@try {
+		<>
+			@try {
+				<ThrowsUndefined set={props.set} />
+			} @pending {
+				<p>{'loading'}</p>
+			} @catch (err) {
+				<p>{('caught ' + err) as string}</p>
+			}
+			<Part set={props.set} name="last" />
+		</>
+	} @pending {
+		<p>{'loading everything'}</p>
+	}
 }

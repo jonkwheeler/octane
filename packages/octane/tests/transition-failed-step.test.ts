@@ -106,8 +106,9 @@ describe('a fallback mounted by a failed transition', () => {
 
 	function loading() {
 		let load!: (text: string) => void;
-		const text = new Promise<string>((resolve) => (load = resolve));
-		return { text, load };
+		let lose!: (error: Error) => void;
+		const text = new Promise<string>((resolve, reject) => ((load = resolve), (lose = reject)));
+		return { text, load, lose };
 	}
 
 	it.each(cases)('waits in a hidden tab: $name', async ({ pending, steps }) => {
@@ -290,13 +291,33 @@ describe('a fallback mounted by a failed transition', () => {
 		expect(visible()).toBe('');
 	});
 
-	// React removes the root here.
-	it.each(slow)('keeps the rest of the page without a next @catch: %i ms', async (time) => {
-		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	it.each(slow)('removes the root without a next @catch: %i ms', async (time) => {
 		const { caught, uncaught, visible } = await failSlowly(time, { near });
-		expect(visible()).toBe('idle. basket full.');
-		expect({ caught, uncaught }).toEqual({ caught: [], uncaught: [] });
-		expect(log).toHaveBeenCalledExactlyOnceWith(expect.any(String), near);
+		expect({ caught, uncaught }).toEqual({ caught: [], uncaught: ['fallback failed'] });
+		expect(visible()).toBe('');
+	});
+
+	it.each(
+		[true, false].flatMap((pending) =>
+			['before', 'after'].map((when) => ({
+				name: `${pending ? 'own' : 'no'} @pending, ${when} the part`,
+				pending,
+				when,
+			})),
+		),
+	)('removes the root if the data of a slow one fails: $name', async ({ pending, when }) => {
+		const { text, lose } = loading();
+		text.catch(() => {});
+		const { page, uncaught, fail, visible } = await mountPage({ pending, near: text });
+		if (when === 'before') await act(async () => lose(near));
+		runOutInFallback(page);
+		await fail(1);
+		if (when === 'after') {
+			expect(visible()).toContain('title old. price 10.');
+			await act(async () => lose(near));
+		}
+		expect(uncaught).toEqual(['fallback failed']);
+		expect(visible()).toBe('');
 	});
 
 	it.each(slow.flatMap((time) => [true, false].map((waits) => ({ time, waits }))))(
@@ -425,23 +446,19 @@ describe('a fallback mounted by a failed transition', () => {
 		expect(visible()).toBe('');
 	});
 
-	// React removes the root in both cases below.
-	it.each(everywhere)('keeps the rest of the page without a next @catch: $name', async (c) => {
-		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	it.each(everywhere)('removes the root without a next @catch: $name', async (c) => {
 		// Other pages whose fallback failed or waited change nothing here.
 		await (await mountPage({ ...c, near, far: 'sorry:' })).fail(c.steps);
 		await failSlowly(10, { near: loading().text, around: true });
-		const { uncaught, fail, visible } = await mountPage({ ...c, near });
+		const { caught, uncaught, fail, visible } = await mountPage({ ...c, near });
 		await fail(c.steps);
-		expect(visible()).toBe('idle.');
-		expect(uncaught).toEqual([]);
-		expect(log).toHaveBeenCalledExactlyOnceWith(expect.any(String), near);
+		expect({ caught, uncaught }).toEqual({ caught: [], uncaught: ['fallback failed'] });
+		expect(visible()).toBe('');
 	});
 
 	it.each([...cases, { name: 'ordinary update', pending: false, steps: 0 }])(
-		'keeps it after a page inside another renderer passed an error on: $name',
+		'removes it after a page inside another renderer passed an error on: $name',
 		async ({ pending, steps }) => {
-			vi.spyOn(console, 'error').mockImplementation(() => {});
 			const passedOn: unknown[] = [];
 			const hosted = await mountPage({ pending, near }, HostedPage, {
 				[Symbol.for('octane.renderer-region.owner')]: {
@@ -455,40 +472,34 @@ describe('a fallback mounted by a failed transition', () => {
 			if (steps) await hosted.fail(steps);
 			else await act(async () => hosted.page.setPrice('unknown'));
 			expect(passedOn).toEqual([near]);
+			expect(hosted.uncaught).toEqual([]);
 			const { uncaught, fail, visible } = await mountPage({ near });
 			await fail(1);
-			expect(visible()).toBe('idle.');
-			expect(uncaught).toEqual([]);
+			expect(uncaught).toEqual(['fallback failed']);
+			expect(visible()).toBe('');
 		},
 	);
 
-	it.each(cases)('keeps a next fallback in which both fail: $name', async (c) => {
-		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+	it.each(cases)('removes the root if both fail in a next fallback: $name', async (c) => {
 		const { uncaught, fail, visible } = await mountPage({ ...c, near, far: 'sorry:', inner: far });
 		await fail(c.steps);
-		expect(visible()).toBe('idle. sorry: fallback failed.');
-		expect(uncaught).toEqual([]);
-		expect(log).toHaveBeenCalledExactlyOnceWith(expect.any(String), far);
+		expect(uncaught).toEqual(['next fallback failed']);
+		expect(visible()).toBe('');
 	});
 
 	it.each([
 		['', () => {}],
 		[', and the time runs out in the first fallback', runOutInFallback],
-	])(
-		'keeps the rest of the page if both fail while the @try itself renders%s',
-		async (_, start) => {
-			const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-			const { page, uncaught, visible } = await mountPage({ near, far });
-			start(page);
-			await act(async () =>
-				page.start(() => {
-					page.setShelf('new');
-					page.setPrice('unknown');
-				}),
-			);
-			expect(visible()).toBe('idle.');
-			expect(uncaught).toEqual([]);
-			expect(log).toHaveBeenCalledExactlyOnceWith(expect.any(String), far);
-		},
-	);
+	])('removes the root if both fail while the @try itself renders%s', async (_, start) => {
+		const { page, caught, uncaught, visible } = await mountPage({ near, far });
+		start(page);
+		await act(async () =>
+			page.start(() => {
+				page.setShelf('new');
+				page.setPrice('unknown');
+			}),
+		);
+		expect({ caught, uncaught }).toEqual({ caught: [], uncaught: ['next fallback failed'] });
+		expect(visible()).toBe('');
+	});
 });
