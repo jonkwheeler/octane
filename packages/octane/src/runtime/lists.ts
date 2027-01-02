@@ -28,7 +28,7 @@ import {
 	isCreatedInRootRender,
 	renderingFocus,
 	captureFocusedMovement,
-	createFocusDriver,
+	drainQueueWithFocus,
 } from './engine.js';
 import {
 	SuspenseException,
@@ -609,7 +609,7 @@ function forBlockImpl<T>(
 
 export const forBlock: typeof forBlockImpl = /* @__PURE__ */ focusEntry(
 	forBlockImpl,
-	createFocusDriver,
+	drainQueueWithFocus,
 );
 
 // A pure row skip bypasses the row's render, and with it the context work its

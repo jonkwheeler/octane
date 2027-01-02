@@ -405,7 +405,6 @@
         "renderingFocus",
         "renderingFocusMoves",
         "drainQueueWithFocus",
-        "createFocusDriver",
         "captureFocusedMovement",
         "drainLayoutUpdates",
         "rethrowAfterControlledRestore",

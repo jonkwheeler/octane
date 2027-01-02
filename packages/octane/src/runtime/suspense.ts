@@ -124,7 +124,7 @@ import {
 	type EffectEventCommitAction,
 	COMMITTING_OWNER,
 	drainPassivesBeforeRender,
-	createFocusDriver,
+	drainQueueWithFocus,
 } from './engine.js';
 import {
 	type EffectDepsSnapshot,
@@ -264,7 +264,7 @@ export let PUBLISH_SUSPENSE_COMMIT: ((state: TrySlot) => void) | null = null;
 // renders element descriptors directly.
 export const tryBlockImpl: typeof tryBlockCore = /* @__PURE__ */ focusEntry(
 	tryBlockCore,
-	createFocusDriver,
+	drainQueueWithFocus,
 );
 
 export function enableHydrateSuspense(): void {

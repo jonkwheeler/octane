@@ -20,7 +20,7 @@ import { formatClientError } from '../error-codes.client.generated.js';
 import { FRAGMENT_TAG, ACTIVITY_TAG, ELEMENT_TAG, PORTAL_TAG } from '../runtime-tags.js';
 import { isRendererContext, registerClientRendererBridge } from '../renderer-bridge.js';
 import type { ComponentBody, ElementDescriptor, Scope } from './types.js';
-import { flushSync, createFocusDriver } from './engine.js';
+import { flushSync, drainQueueWithFocus } from './engine.js';
 import { type TrackedThenable, useThenable, trackThenable } from './use.js';
 import {
 	renderClientContextProvider,
@@ -532,7 +532,7 @@ function enableDescriptorCapabilities(): void {
  */
 export function enableKeyedDescriptors(): void {
 	installKeyedReconciler();
-	installFocusPreservation(createFocusDriver);
+	installFocusPreservation(drainQueueWithFocus);
 }
 
 /** @internal Compiler-classified createElement: capabilities installed statically at module init. */

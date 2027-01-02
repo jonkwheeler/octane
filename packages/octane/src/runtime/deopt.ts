@@ -60,7 +60,7 @@ import {
 	retireRootBlock,
 	renderingFocus,
 	captureFocusedMovement,
-	createFocusDriver,
+	drainQueueWithFocus,
 	retireEventHostTree,
 } from './engine.js';
 import { CONTEXT_DEPENDENCIES } from './context.js';
@@ -1167,7 +1167,7 @@ function reconcileDeoptHostImpl(
 
 export const reconcileDeoptHost: typeof reconcileDeoptHostImpl = /* @__PURE__ */ focusEntry(
 	reconcileDeoptHostImpl,
-	createFocusDriver,
+	drainQueueWithFocus,
 );
 
 // Reconcile a host element's children in place, reusing existing child nodes: keyed
