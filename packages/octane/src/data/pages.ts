@@ -184,6 +184,8 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain, retir
 		null;
 	/** The load of `staged` in flight, which every caller joins; null once it stops at a page that failed. */
 	let following: Promise<void> | null = null;
+	/** Ends the wait for a page that the store hides. */
+	let release: (() => void) | undefined;
 	let parts: ReadSnapshot<any>[] = [];
 	let snapshot: PagesSnapshot<any> | null = null;
 	let hidden: PagesSnapshot<any> | null = null;
@@ -196,6 +198,7 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain, retir
 		staged = null;
 		snapshot = null;
 		parts = [];
+		release?.();
 	}
 	function unwatch() {
 		for (const stop of stops.splice(0)) stop();
@@ -284,8 +287,20 @@ function createPages(store: DataStore, read: Read<any, any>, chain: Chain, retir
 		if (store.retired) return;
 		const { pages, count, reload } = staged!;
 		if (again) await pages[pages.length - 1]!.handle.refresh();
+		let hid = false;
 		while (!store.retired) {
-			const part = pages[pages.length - 1]!.handle.getSnapshot();
+			const last = pages[pages.length - 1]!;
+			const part = last.handle.getSnapshot();
+			if (part === HIDDEN || (hid && part.status === 'pending')) {
+				// The store hides its reads until the owner confirms the account, or the session ends.
+				// A page that has left memory by then loads again.
+				hid = part === HIDDEN;
+				await new Promise<void>((resolve, reject) => {
+					release = resolve;
+					store.prefetch(read, last.input).then(resolve, reject);
+				});
+				continue;
+			}
 			if (!confirmed(part) || part.error !== undefined) {
 				// The list stays as it was, and `loadMore` loads this page again.
 				snapshot = { ...snapshot!, refreshing: false, error: part.error, more: true };

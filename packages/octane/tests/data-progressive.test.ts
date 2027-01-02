@@ -57,6 +57,8 @@ const search = read({
 });
 /** The same search, kept running whoever watches. */
 const lookup = read({ name: 'catalog.lookup', input: query, output: search.output });
+/** The same search again, which leaves memory once nothing reads it. */
+const brief = read({ ...lookup, name: 'catalog.brief', keep: 1 });
 /** The same search again, whose values are current for a minute. */
 const settledSearch = read({
 	name: 'catalog.settled',
@@ -761,7 +763,7 @@ describe('octane/data progressive reads through a shared owner', () => {
 		return Array.from({ length: count }, () => {
 			const channel = new MessageChannel();
 			owner.connect(channel.port1);
-			const store = createReplica(channel.port2, { contracts: [search, lookup] });
+			const store = createReplica(channel.port2, { contracts: [search, lookup, brief] });
 			closers.push(() => {
 				void store.retire();
 				channel.port1.close();
@@ -792,6 +794,66 @@ describe('octane/data progressive reads through a shared owner', () => {
 		expect(list.getSnapshot()).toBe(shown);
 		document.dispatchEvent(new Event('resume'));
 		await vi.waitFor(() => expect(shown).toEqual(held));
+	});
+
+	describe('a cursor list whose refresh the tab freezes in', () => {
+		/** A list of two pages, whose refresh has loaded the first. The second waits for its reply. */
+		async function refreshing(search: typeof lookup) {
+			const server = catalog();
+			const store = tabs(server.transport, 1)[0]!;
+			const list = pages(store, search, { q: 'fern' }, byCursor);
+			list.subscribe(() => {});
+			(await server.call(0)).finish(shelf(['Atlas'], 'a'));
+			await loaded(list);
+			const more = list.loadMore();
+			(await server.call(1)).finish(shelf(['Basics']));
+			await more;
+			const refreshed = list.refresh();
+			(await server.call(2)).finish(shelf(['New Atlas'], 'b'));
+			return { server, store, list, refreshed, second: await server.call(3) };
+		}
+		const signal = (name: string) => document.dispatchEvent(new Event(name));
+
+		it.each(['before', 'after'])(
+			'shows the new rows if the reply comes %s the owner confirms the account',
+			async (when) => {
+				const { server, list, refreshed, second } = await refreshing(lookup);
+				signal('freeze');
+				if (when === 'before') {
+					second.finish(shelf(['New Basics']));
+					await quiet();
+				}
+				signal('resume');
+				await loaded(list);
+				second.finish(shelf(['New Basics']));
+				await refreshed;
+				expect(titles(list)).toEqual(['New Atlas', 'New Basics']);
+				expect(list.getSnapshot()).toMatchObject({ refreshing: false, more: false });
+				expect(server.calls).toHaveLength(4);
+			},
+		);
+
+		it('loads a page again that left memory before the owner confirmed the account', async () => {
+			const { server, list, refreshed, second } = await refreshing(brief);
+			signal('freeze');
+			second.finish(shelf(['New Basics']));
+			await quiet(30);
+			signal('resume');
+			(await server.call(4)).finish(shelf(['Newer Basics']));
+			await refreshed;
+			expect(titles(list)).toEqual(['New Atlas', 'Newer Basics']);
+			expect(list.getSnapshot()).toMatchObject({ refreshing: false, more: false });
+		});
+
+		it('ends the refresh when the session ends before that', async () => {
+			const { store, list, refreshed, second } = await refreshing(lookup);
+			signal('freeze');
+			second.finish(shelf(['New Basics']));
+			await quiet();
+			await store.dispose();
+			await refreshed;
+			expect(list.getSnapshot()).toMatchObject({ status: 'pending', value: undefined });
+		});
 	});
 
 	it('shows a preview in each tab waiting on the read, and in one that joins after it', async () => {
