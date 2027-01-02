@@ -1297,14 +1297,12 @@ describe('the error of a raw <form action={fn}>', () => {
 				if (outcome === 'throws') throw failure;
 				return Promise.reject(failure);
 			}, where);
-			page.submit();
-			await settle();
+			await act(() => page.submit());
 			expect(page.el.textContent).toBe('offline');
 			expect(page.reported).toEqual([failure]);
 			flushSync(() => page.api.reset());
 			expect(page.el.textContent).toBe('save');
-			page.submit();
-			await settle();
+			await act(() => page.submit());
 			expect(calls).toBe(2);
 			expect(page.el.textContent).toBe('save');
 			expect(page.reported).toHaveLength(1);
