@@ -1107,8 +1107,14 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 		// The initial chain is empty even though its DOM is already owned: server
 		// nodes or raw hosts being upgraded to Blocks. A failed adoption discards
 		// fresh scopes, not those hosts, while restoring the original range.
+		const adopt = HOST_BODY ? state.adopt : null;
 		journalUndo(() => {
 			seen.delete(state);
+			if (adopt === null) return;
+			// An upgrade whose first rows suspended in an earlier render is the
+			// slot's list already, so it has to go back to the one still to fill.
+			state.adopt = adopt;
+			restoreForSlot(state, { empty: null }, []);
 		});
 		// No chain record restores indices here, so rows that already exist keep
 		// theirs individually before reconcileKeyed moves them.
@@ -1271,8 +1277,9 @@ function restoreForSlot(state: ForSlot, snapshot: any, chain: Block[] | null): v
 	// Those teardowns dispatch their cleanup errors immediately, and an error
 	// routed to the enclosing boundary flips it to @catch — disposing this
 	// slot's whole range out from under the restore. Same mid-render teardown
-	// invariant as renderReturnedValue's disposed check: stop here.
-	if (state.end.parentNode === null) return;
+	// invariant as renderReturnedValue's disposed check: stop here. The end of an
+	// upgrade's list has no parent before its first commit.
+	if (state.end.parentNode === null && !(HOST_BODY && state.adopt !== null)) return;
 	state.head = chain === null ? snapshot.head : (chain[0] ?? null);
 	state.tail = chain === null ? snapshot.tail : (chain[chain.length - 1] ?? null);
 	state.size = chain === null ? snapshot.size : chain.length;
