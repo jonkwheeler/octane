@@ -138,6 +138,25 @@ export function Layouts({ load }: PageProps) {
 	);
 }
 
+function Providers({ children }: { children: OctaneNode }) {
+	return <>{children}</>;
+}
+
+/** A wrapper without an element of its own around the page. */
+export function Wrapped({ load }: PageProps) {
+	const open = true;
+	return (
+		<Providers>
+			@if (open) {
+				<b>Open</b>
+			}
+			<Suspense fallback="Loading">
+				<Late id="a" load={load} />
+			</Suspense>
+		</Providers>
+	);
+}
+
 export function Caught({ load }: PageProps) {
 	return (
 		<>

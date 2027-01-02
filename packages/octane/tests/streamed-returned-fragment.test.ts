@@ -83,6 +83,7 @@ const pages: Array<[Page, string[]]> = [
 	['Nested', ['a: apple', 'b: bread']],
 	['Rows', ['a: apple', 'b: bread', 'c: cheese', 'd: dates']],
 	['Layouts', ['c: cheese', 'b: bread', 'a: apple']],
+	['Wrapped', ['a: apple']],
 	['Caught', ['Sold out']],
 	['ReadsInFragment', ['a: apple', 'b: bread']],
 ];

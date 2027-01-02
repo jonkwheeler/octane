@@ -5,7 +5,12 @@ import {
 	PreconfiguredRouterProvider,
 } from '@octanejs/tanstack-router/compiled';
 import { mount, nextPaint } from '../_helpers';
-import { makeCompiledRouter, makeCompiledFileRouter } from '../_fixtures/compiled-router.tsrx';
+import {
+	makeCompiledFileRouter,
+	makeCompiledRouter,
+	makeFailingRouter,
+	makeReadingRouter,
+} from '../_fixtures/compiled-router.tsrx';
 import { createDeferred } from '../_fixtures/concurrent-navigation.tsrx';
 
 async function settle() {
@@ -439,6 +444,134 @@ describe('opt-in compiled router rendering', () => {
 			view.unmount();
 		}
 	});
+
+	describe.each(['error', 'not-found'] as const)('a route that fails with an %s', (failure) => {
+		async function open(pages: { own?: boolean; root?: boolean }) {
+			const router = makeFailingRouter(failure, pages);
+			await router.load();
+			const view = mount(CompiledRouterProvider as any, { router });
+			await settle();
+			return {
+				view,
+				async go(to: string) {
+					let done = false;
+					void router.navigate({ to }).then(() => (done = true));
+					await settle();
+					expect(done).toBe(true);
+				},
+			};
+		}
+
+		it('shows its own page, and the next route after it', async () => {
+			const { view, go } = await open({ own: true });
+			try {
+				const header = view.find('header');
+				const own = failure === 'error' ? '.route-error' : '.not-found';
+				await go('/broken');
+				expect(view.find(own).textContent).toBe('gone');
+				await go('/');
+				expect(view.findAll(own)).toHaveLength(0);
+				expect(view.find('.go-item').textContent).toBe('Open item');
+				await go('/broken');
+				await go('/worse');
+				expect(view.findAll(own)).toHaveLength(0);
+				expect(view.find(`.worse-${failure}`).textContent).toBe('gone');
+				await go('/');
+				expect(view.find('.go-item').textContent).toBe('Open item');
+				expect(view.find('header')).toBe(header);
+			} finally {
+				view.unmount();
+			}
+		});
+
+		it.each([
+			['useParams', 'a'],
+			['useSearch', 'first'],
+			['useLoaderData', 'loaded'],
+			['useMatch', '/broken/$id'],
+		] as const)(
+			'shows a page that reads its route with %s, and the next route after it',
+			async (hook, value) => {
+				const router = makeReadingRouter(failure, hook);
+				await router.load();
+				const view = mount(CompiledRouterProvider as any, { router });
+				const go = async (to: string) => {
+					await router.navigate({ to } as any);
+					await settle();
+				};
+				try {
+					await settle();
+					const header = view.find('header');
+					await go('/broken/a');
+					expect(view.find('.reads').textContent).toBe(value);
+					await go('/broken/b');
+					expect(view.find('.reads').textContent).toBe(hook === 'useParams' ? 'b' : value);
+					await go('/fine');
+					expect(view.find('.fine').textContent).toBe('fine');
+					await go('/broken/a');
+					await go('/');
+					expect(view.find('.go-item').textContent).toBe('Open item');
+					expect(view.find('header')).toBe(header);
+				} finally {
+					view.unmount();
+				}
+			},
+		);
+
+		it('shows the page of the root, and the next route after it', async () => {
+			const { view, go } = await open({ root: true });
+			try {
+				for (let i = 0; i < 2; i++) {
+					await go('/broken');
+					expect(view.findAll('header')).toHaveLength(0);
+					// The root has a page only for a not-found.
+					if (failure === 'error')
+						expect(view.find('strong').textContent).toBe('Something went wrong!');
+					else expect(view.find('.not-found').textContent).toBe('gone');
+					await go('/');
+					expect(view.find('.go-item').textContent).toBe('Open item');
+				}
+			} finally {
+				view.unmount();
+			}
+		});
+
+		it('shows the default error page when no route has one, and the next route after it', async () => {
+			const { view, go } = await open({});
+			try {
+				for (let i = 0; i < 2; i++) {
+					await go('/broken');
+					expect(view.find('strong').textContent).toBe('Something went wrong!');
+					await go('/');
+					expect(view.find('.go-item').textContent).toBe('Open item');
+				}
+			} finally {
+				view.unmount();
+			}
+		});
+	});
+
+	// As in React's router: the boundary of the error page catches it first.
+	it.each(['own', 'default'] as const)(
+		"keeps a not-found from a parent's page when the route has its %s error page",
+		async (errorPage) => {
+			const router = makeFailingRouter('not-found', { root: true, errorPage });
+			await router.load();
+			const view = mount(CompiledRouterProvider as any, { router });
+			await settle();
+			try {
+				await router.navigate({ to: '/broken' });
+				await settle();
+				expect(view.findAll('.not-found, .route-error')).toHaveLength(0);
+				expect(view.find('strong').textContent).toBe('Something went wrong!');
+				await router.navigate({ to: '/' });
+				await settle();
+				expect(view.find('.go-item').textContent).toBe('Open item');
+			} finally {
+				view.unmount();
+			}
+		},
+	);
 
 	it('passes an error thrown by a route callback to the parent error boundary', async () => {
 		const onCatch = vi.fn(() => {
