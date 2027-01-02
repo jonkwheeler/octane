@@ -5662,7 +5662,7 @@ function enterComponentFrame(
 	// this output — skip the frame's `<!--[-->…<!--]-->` wrap. The FRAME itself
 	// is still created (use() path keys / seed order unchanged); the client's
 	// componentSlot(inherit) borrows the parent range instead of adopting.
-	// 2: the call is a returned value, and its component's range bounds it.
+	// 2: the call is a returned value. Its component's range bounds it, if it has one.
 	inherit: boolean | 2 | undefined,
 	instanceKey: ServerSignalInstanceKey | undefined,
 	bindingMarker: string | undefined,
@@ -5689,7 +5689,9 @@ function enterComponentFrame(
 	CURRENT_PROPS = props;
 	CURRENT_PARENT_SCOPE = parentScope;
 	ASYNC_SCOPE = frame.asyncScope;
-	RETURN_IN_RANGE = MARKERS && (inherit !== true || RETURN_IN_RANGE);
+	// A call without a range of its own has the one its caller has. The JSX that a
+	// root component returns has none, like the root.
+	RETURN_IN_RANGE = MARKERS && (!inherit || RETURN_IN_RANGE);
 	if (instanceKey !== undefined) SIGNAL_COMPONENT_INSTANCE_KEY = instanceKey;
 	SIGNAL_CONTROL_SITE = '';
 	SIGNAL_LIST_KEYS = rendererListKeys ?? null;
@@ -6984,10 +6986,14 @@ export const ViewTransition = /* @__PURE__ */ markComponentFlags(
 		};
 		VT_SSR_STACK.push(cand);
 		const seqBefore = VT_SSR_TRY_SEQ;
+		// The children render in the range written below, without a frame.
+		const outerReturnInRange = RETURN_IN_RANGE;
+		RETURN_IN_RANGE = MARKERS;
 		let inner: string;
 		try {
 			inner = ssrChildrenHtml(props.children, scope);
 		} finally {
+			RETURN_IN_RANGE = outerReturnInRange;
 			VT_SSR_STACK.pop();
 		}
 		const named = explicit || (props.scope !== 'element' && VT_SSR_TRY_SEQ !== seqBefore);
