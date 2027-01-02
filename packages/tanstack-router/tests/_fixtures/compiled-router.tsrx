@@ -13,6 +13,7 @@ import {
 	useLoaderData,
 	useNavigate,
 	useParams,
+	useSearch,
 	useLocation,
 	useCanGoBack,
 	useMatches,
@@ -166,6 +167,90 @@ export function makeCompiledRouter(
 		defaultPendingMs: 0,
 		defaultPendingMinMs: 0,
 		...(opts.wrap ? { Wrap: Layout } : {}),
+	});
+}
+
+function WorseErrorView(props: ErrorComponentProps) @{
+	<p class="worse-error">{(props.error as Error).message}</p>
+}
+function WorseNotFoundView(props: NotFoundRouteProps) @{
+	<p class="worse-not-found">{props.data as string}</p>
+}
+
+/** The hooks that read the match of a route. */
+const readers = {
+	useParams: () => (useParams({ from: '/broken/$id' } as any) as any).id,
+	useSearch: () => (useSearch({ from: '/broken/$id' } as any) as any).tab,
+	useLoaderData: () => useLoaderData({ from: '/broken/$id' } as any),
+	useMatch: () => (getRouteApi('/broken/$id' as any).useMatch() as any).routeId,
+};
+
+/** A route whose pages for a failure read its match, and a route that works. Both have pages. */
+export function makeReadingRouter(failure: 'error' | 'not-found', hook: keyof typeof readers) {
+	function Fail() {
+		throw failure === 'error' ? new Error('gone') : notFound({ data: 'gone' });
+	}
+	function ReadsItsRoute() @{
+		const value = readers[hook]();
+		<p class="reads">{String(value)}</p>
+	}
+	const root = new BaseRootRoute({ component: Layout });
+	const home = new BaseRoute({ getParentRoute: () => root, path: '/', component: Home });
+	const fine = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'fine',
+		component: () => @{
+			<p class="fine">fine</p>
+		},
+		errorComponent: WorseErrorView,
+		notFoundComponent: WorseNotFoundView,
+	});
+	const broken = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'broken/$id',
+		validateSearch: () => ({ tab: 'first' }),
+		loader: () => 'loaded',
+		component: Fail,
+		errorComponent: ReadsItsRoute,
+		notFoundComponent: ReadsItsRoute,
+	});
+	return createRouter({
+		routeTree: root.addChildren([home, fine, broken]),
+		history: createMemoryHistory({ initialEntries: ['/'] }),
+	});
+}
+
+/** Two routes that fail while they render, and a home route without a page for an error. */
+export function makeFailingRouter(
+	failure: 'error' | 'not-found',
+	pages: { own?: boolean; root?: boolean; errorPage?: 'own' | 'default' },
+) {
+	function Fail() {
+		throw failure === 'error' ? new Error('gone') : notFound({ data: 'gone' });
+	}
+	const root = new BaseRootRoute({
+		component: Layout,
+		notFoundComponent: pages.root ? NotFoundView : undefined,
+	});
+	const home = new BaseRoute({ getParentRoute: () => root, path: '/', component: Home });
+	const broken = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'broken',
+		component: Fail,
+		errorComponent: pages.own || pages.errorPage === 'own' ? ErrorView : undefined,
+		notFoundComponent: pages.own ? NotFoundView : undefined,
+	});
+	const worse = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'worse',
+		component: Fail,
+		errorComponent: WorseErrorView,
+		notFoundComponent: WorseNotFoundView,
+	});
+	return createRouter({
+		routeTree: root.addChildren([home, broken, worse]),
+		history: createMemoryHistory({ initialEntries: ['/'] }),
+		defaultErrorComponent: pages.errorPage === 'default' ? ErrorView : undefined,
 	});
 }
 

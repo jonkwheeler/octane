@@ -125,6 +125,7 @@ import {
 	warnMissingListKey,
 	getDeoptDesc,
 	prepareDeoptList,
+	queuePlainDeletion,
 	iterableChildArray,
 	itemRange,
 	descNeedsBlocks,
@@ -796,13 +797,6 @@ export function childSlot(
 			rootShapeChanged = true;
 		}
 	}
-	if (
-		state === undefined &&
-		hydration !== null &&
-		!hydrationTransparent &&
-		parentBlock === hydration.rootBlock
-	)
-		ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 	// This call adopted the server's `<!--[-->…<!--]-->` pair as the slot's range,
 	// or is the first render of a slot lent its list item's or returning
 	// component's range.
@@ -839,6 +833,13 @@ export function childSlot(
 			slotKey === 0 &&
 			anchor === parentBlock.endMarker &&
 			bordersOutput(parentBlock);
+		if (
+			!returned &&
+			hydration !== null &&
+			!hydrationTransparent &&
+			parentBlock === hydration.rootBlock
+		)
+			ensureHydrationChildSlots().rootSlot(hydration, anchor ?? null, value, preparedList !== null);
 		if (hydrationTransparent) {
 			// The selected hydration container begins below this logical return
 			// slot. Keep its lifecycle/block, but leave the server cursor and ranges
@@ -1047,7 +1048,8 @@ export function childSlot(
 		state.end = end;
 	}
 
-	if (PORTAL_CHILD && PORTAL_CHILD(state, value, parentBlock, domParent, hydration)) return;
+	if (PORTAL_CHILD && PORTAL_CHILD(state, value, parentBlock, domParent, hydration, upgradeArmed))
+		return;
 
 	// Arrays, iterables, Fragment descriptors, and a lone explicitly-keyed
 	// element share one keyed-list regime. Keeping a keyed single child in this
@@ -1118,14 +1120,8 @@ export function childSlot(
 			let n: Node | null = getFirstChild(domParent);
 			while (n !== null) {
 				const next: Node | null = getNextSibling(n);
-				if (ROOT_RENDER_TRANSACTION !== null) {
-					const outgoing = n;
-					queueRootDeletion(
-						DEOPT_REF_DETACH ? () => DEOPT_REF_DETACH!(outgoing, null) : null,
-						outgoing,
-						outgoing,
-					);
-				} else {
+				if (ROOT_RENDER_TRANSACTION !== null) queuePlainDeletion(n);
+				else {
 					if (DEOPT_REF_DETACH) DEOPT_REF_DETACH(n, null);
 					domParent.removeChild(n);
 				}
