@@ -421,6 +421,51 @@ export function App() { const [id, setId] = useState(1); api.setId = setId; retu
 		},
 	);
 
+	// A component that waits twice. The second request needs the answer to the first.
+	describe.each([
+		['a store', 'useSyncExternalStore(subscribe, () => stored)', ['', ''], STORE],
+		['a context', 'use(Id)', ['<Provider>', '</Provider>'], ''],
+	])('with two requests in a row, by %s', (_name, id, [before, after], setup) => {
+		const app = STATIC(
+			`${before}${REVIEWS('<Twice />')}<Show name="product" id={1} />${after}`,
+			`${setup}function Twice() { const id = ${id}; const first = use(load('reviews ' + id)); const second = use(load('stars of ' + first)); return <b>{id + ': ' + second}</b>; }\n`,
+		);
+
+		it('does not mix two products', async () => {
+			const { to, answer, page } = await open(app);
+			await answer('product 1');
+			await answer('reviews 1');
+			await to(2);
+			await answer('stars of reviews 1');
+			await answer('reviews 2');
+			expect(page()).toBe('loading reviews. product 1.');
+			await answer('stars of reviews 2');
+			expect(page()).toBe('2: stars of reviews 2. product 1.');
+		});
+
+		it('asks again after the limit, although it waited once more', async () => {
+			const { to, answer, page } = await open(app);
+			await answer('product 1');
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				for (let id = 2; id <= 5; id++) {
+					await to(id);
+					await answer(`reviews ${id - 1}`);
+				}
+				await answer('stars of reviews 4');
+				expect(page()).toBe('5: stars of reviews 4. product 1.');
+				await act(async () => vi.advanceTimersByTime(1000));
+				expect(page()).toBe('loading reviews. product 1.');
+				await answer('reviews 5');
+				await answer('stars of reviews 5');
+				expect(page()).toBe('5: stars of reviews 5. product 1.');
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
 	it('keeps the request of an area that the update does not concern', async () => {
 		const { to, answer, api } = await open(
 			STATIC(

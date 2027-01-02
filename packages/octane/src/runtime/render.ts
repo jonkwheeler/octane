@@ -918,20 +918,20 @@ export function renderBlockInner(block: Block, replay: boolean): true | undefine
 			if (EFFECT_EVENT_UPDATES_USED && rare.eventRender !== 0) rare.eventRender++;
 			if (ROOT_SUSPENSE) {
 				rare.thenableIdx = 0;
-				// Negative until something changes in this render (inputChanged). If the last
-				// render finished and left it negative, its answer wasn't late: count from 0.
-				if (rare.inputChanges !== 0) {
+				const finished = (block as any).__thenableDone === true;
+				const keeps = RESUME_REPLAY && !missedUpdate && !finished;
+				// Negative until something changes in this render (inputChanged).
+				let changes = Math.abs(rare.inputChanges);
+				if (changes !== 0) {
 					if (rare.calmTimer !== undefined) clearHostTimeout(rare.calmTimer);
-					rare.inputChanges =
-						rare.inputChanges < 0 && (block as any).__thenableDone === true
-							? 0
-							: -Math.abs(rare.inputChanges);
+					// Above the limit, it has to ask again for what it still keeps.
+					if (!keeps) changes = Math.min(changes, 3);
+					else if (changes > 3) atCommit(renderWhenCalm, block);
+					// The last render finished without a change, so its answer wasn't late.
+					rare.inputChanges = finished && rare.inputChanges < 0 ? 0 : -changes;
 				}
 				const tState = rare.thenables;
-				if (
-					tState !== undefined &&
-					(!RESUME_REPLAY || missedUpdate || (block as any).__thenableDone === true)
-				) {
+				if (tState !== undefined && !keeps) {
 					if (tState.length !== 0) tState.length = 0;
 					rare.batchThenables = undefined;
 				}
@@ -1796,14 +1796,18 @@ function endReplay(block: Block): void {
  * late, something may change all the time, such as a clock: it shows what it has.
  */
 function inputChanged(block: Block): void {
+	const rare = blockRare(block);
 	if (RESUME_REPLAY) {
-		const rare = blockRare(block);
 		rare.inputChanges = Math.abs(rare.inputChanges) + 1;
 		if (rare.inputChanges > 3) {
 			atCommit(renderWhenCalm, block);
 			return;
 		}
 	}
+	// What this render has not read yet was asked for with the old inputs.
+	const { thenables, batchThenables, thenableIdx } = rare;
+	if (thenables !== undefined) thenables.length = thenableIdx;
+	if (batchThenables !== undefined) batchThenables.length = thenableIdx * 2;
 	endReplay(block);
 }
 
