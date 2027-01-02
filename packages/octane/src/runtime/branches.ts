@@ -46,6 +46,8 @@ import {
 } from './render.js';
 import { removeRange } from './lists.js';
 import {
+	atCommit,
+	boundPassthroughSlot,
 	slotNext,
 	slotFrontier,
 	queueFrontier,
@@ -1265,6 +1267,7 @@ export function ifBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
 	}
 	const next: 0 | 1 = cond ? 1 : 0;
 	renderBranchSlot(
@@ -1373,6 +1376,7 @@ export function switchBlock(
 		};
 		parentScope.slots[slotKey] = state;
 		registerSlot(parentScope, state);
+		if (passthrough) atCommit(boundPassthroughSlot, [state, parentScope.block, domParent]);
 	}
 	// Pick the first matching case, or fall back to default.
 	let nextIdx = -2;

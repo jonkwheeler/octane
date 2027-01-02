@@ -10,6 +10,7 @@ import { loadCompiledFixtureSource, loadServerFixture } from '../_server-fixture
 import {
 	BoundaryArrayClient,
 	BoundaryClient,
+	BoundaryEmptySiblingClient,
 	BoundaryFailingCleanupClient,
 	BoundaryFailingListClient,
 	BoundaryFailingMessageClient,
@@ -25,6 +26,8 @@ import {
 	BoundaryReplacedCleanupClient,
 	BoundarySuspendingArrayClient,
 	BoundarySuspendingListClient,
+	BoundarySwitchedPageClient,
+	type SwitchedPageProps,
 } from './_fixtures/range-boundary.tsrx';
 
 const fixture = join(import.meta.dirname, '_fixtures/range-boundary.tsrx');
@@ -655,6 +658,50 @@ describe('hydration range boundary', () => {
 			expect(container.textContent).toBe('');
 		},
 	);
+
+	it.each(['returned', 'hole', 'suspense', 'unkeyed'] as const)(
+		'switches what a component around the hydrated page shows (%s)',
+		async (shape) => {
+			container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+			const counter = container.querySelector('#range-boundary-counter');
+			const props: SwitchedPageProps = { page: 'a', shown: true, shape };
+			const errors: unknown[] = [];
+			const root = hydrateRoot(container, BoundarySwitchedPageClient, props, {
+				onRecoverableError: (error) => errors.push(error),
+				onUncaughtError: (error) => errors.push(error),
+			});
+			flushSync(() => {});
+			expect(container.querySelector('#range-boundary-counter')).toBe(counter);
+			const show = async (change: Partial<SwitchedPageProps>) => {
+				Object.assign(props, change);
+				await act(() => flushSync(() => root.render(BoundarySwitchedPageClient, { ...props })));
+				expect(errors).toEqual([]);
+				expect(container.textContent).toBe(props.shown ? 'count 0' : 'hidden');
+			};
+			await show({ shown: false });
+			await show({ page: 'b' });
+			await show({ shown: true });
+			await show({ shown: false, page: 'c' });
+			await show({ shown: true });
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it('keeps the hydrated page when a component next to it that renders nothing leaves', async () => {
+		container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+		const counter = container.querySelector<HTMLElement>('#range-boundary-counter')!;
+		const root = hydrateRoot(container, BoundaryEmptySiblingClient, { shown: true });
+		flushSync(() => {});
+		flushSync(() => counter.click());
+		for (const shown of [false, true, false]) {
+			await act(() => flushSync(() => root.render(BoundaryEmptySiblingClient, { shown })));
+			expect(container.querySelector('#range-boundary-counter')).toBe(counter);
+			expect(container.textContent).toBe('count 1');
+		}
+		root.unmount();
+		expect(container.textContent).toBe('');
+	});
 
 	it.each(
 		(['effect', 'layout effect'] as const).flatMap((cleanup) => [
