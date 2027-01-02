@@ -868,9 +868,8 @@ export interface OffscreenCapture {
 
 // A target has one effective ref binding; array refs remain one composite value.
 // If render-phase replays queue several identities for the same target, the last
-// canceled attach is the manifest's current ref and therefore the only one the
-// hide walk can attempt to detach.
-export type UncommittedRefAttaches = Map<Element | FragmentInstance, any>;
+// canceled attach is the manifest's current ref.
+export type UncommittedRefAttaches = WeakMap<Element | FragmentInstance, any>;
 
 export interface HydrateSlot {
 	__kind: 'hydrateBlockSlot';
@@ -1146,7 +1145,8 @@ export interface TrySlot {
 /** The kind of render that threw. Without one, the error comes from an effect or a ref. */
 export type FailedMode = 'urgent' | 'transition' | undefined;
 /**
- * DOM handlers return their own surviving catch block; external bridges return void.
+ * DOM handlers return their own surviving catch block, or null if they report the error
+ * themselves; external bridges return void.
  * `late`: the error of a cleanup that ran after its content had left. `false`: nobody can show it.
  */
 export type TryHandler = (

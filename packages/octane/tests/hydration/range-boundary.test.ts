@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { act, flushSync, hydrateRoot } from '../../src/index.js';
+import { act, flushSync, hydrateRoot, startTransition } from '../../src/index.js';
 import { bindPresentationView, type SSRScope } from '../../src/runtime.server.js';
 import * as ServerRuntime from 'octane/server';
 import * as ServerRuntimeInternal from 'octane/internal/server';
@@ -10,14 +10,24 @@ import { loadCompiledFixtureSource, loadServerFixture } from '../_server-fixture
 import {
 	BoundaryArrayClient,
 	BoundaryClient,
+	BoundaryEmptySiblingClient,
+	BoundaryFailingCleanupClient,
 	BoundaryFailingListClient,
+	BoundaryFailingMessageClient,
+	BoundaryFailingShellClient,
 	BoundaryFailingSuspenseClient,
+	BoundaryKeyedPageClient,
+	BoundaryLeavingCleanupClient,
 	BoundaryListClient,
 	BoundaryNestedListClient,
 	BoundaryPendingBodyClient,
+	BoundaryPendingFailsClient,
 	BoundaryPendingHeadClient,
+	BoundaryReplacedCleanupClient,
 	BoundarySuspendingArrayClient,
 	BoundarySuspendingListClient,
+	BoundarySwitchedPageClient,
+	type SwitchedPageProps,
 } from './_fixtures/range-boundary.tsrx';
 
 const fixture = join(import.meta.dirname, '_fixtures/range-boundary.tsrx');
@@ -565,6 +575,306 @@ describe('hydration range boundary', () => {
 		} finally {
 			error.mockRestore();
 		}
+	});
+
+	it.each([
+		['an update', (update: () => void) => flushSync(update)],
+		['a transition', (update: () => void) => startTransition(update)],
+	])('replaces hydrated content above the range owner that fails in %s', async (_, run) => {
+		const shell = { fail: (_failed: boolean) => {}, left: [] as string[] };
+		container.innerHTML = ServerRuntime.renderToString(server.ServerShell, { shell }).html;
+		const button = container.querySelector('#range-boundary-counter');
+		const caught = vi.fn();
+		const root = hydrateRoot(
+			container,
+			BoundaryFailingShellClient,
+			{ shell },
+			{ onCaughtError: caught },
+		);
+		flushSync(() => {});
+		expect(container.querySelector('#range-boundary-counter')).toBe(button);
+
+		for (let round = 1; round <= 2; round++) {
+			container.querySelector<HTMLElement>('#range-boundary-input')!.focus();
+			shell.left.length = 0;
+			await act(() => run(() => shell.fail(true)));
+			expect(container.textContent).toBe('shell failed');
+			// Its cleanup still sees it in the page. As in React, its events start no handler.
+			expect(shell.left).toEqual(['in the page']);
+			expect(caught).toHaveBeenCalledTimes(round);
+
+			await act(() => container.querySelector<HTMLElement>('#range-boundary-error')!.click());
+			expect(container.textContent).toBe('count 0');
+		}
+		root.unmount();
+		expect(container.textContent).toBe('');
+	});
+
+	it('takes the message of a boundary along as it fails itself and an outer @catch shows that', async () => {
+		const shell = { fail: (_failed: boolean) => {}, left: [] as string[] };
+		container.innerHTML = ServerRuntime.renderToString(server.ServerShell, { shell }).html;
+		const root = hydrateRoot(container, BoundaryFailingMessageClient, { shell });
+		flushSync(() => {});
+		for (let round = 1; round <= 2; round++) {
+			await act(() => flushSync(() => shell.fail(true)));
+			expect(container.textContent).toBe('shell failed');
+			await act(() => container.querySelector<HTMLElement>('#range-boundary-message')!.click());
+			expect(container.textContent).toBe('message failed');
+			await act(() => container.querySelector<HTMLElement>('#range-boundary-error')!.click());
+			expect(container.textContent).toBe('count 0');
+		}
+		root.unmount();
+		expect(container.textContent).toBe('');
+	});
+
+	it.each([['before'], ['after']])(
+		'takes the fallback along as the key around a hydrated <Suspense> changes %s the data arrives',
+		async (when) => {
+			const content: Parameters<typeof BoundaryKeyedPageClient>[0]['content'] = {
+				fails: null,
+				set: () => {},
+			};
+			container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+			const button = container.querySelector('#range-boundary-counter');
+			const root = hydrateRoot(container, BoundaryKeyedPageClient, { page: 'a', content });
+			flushSync(() => {});
+			expect(container.querySelector('#range-boundary-counter')).toBe(button);
+			let arrive!: () => void;
+			const value = { ready: false, promise: new Promise<void>((resolve) => (arrive = resolve)) };
+			await act(() => flushSync(() => content.set(value)));
+			expect(container.textContent).toBe('loading');
+			const data = () => {
+				value.ready = true;
+				arrive();
+			};
+			if (when === 'after') await act(data);
+			await act(() =>
+				flushSync(() => root.render(BoundaryKeyedPageClient, { page: 'b', content })),
+			);
+			expect(container.textContent).toBe('count 0');
+			if (when === 'before') await act(data);
+			expect(container.textContent).toBe('count 0');
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it.each(['returned', 'hole', 'suspense', 'unkeyed'] as const)(
+		'switches what a component around the hydrated page shows (%s)',
+		async (shape) => {
+			container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+			const counter = container.querySelector('#range-boundary-counter');
+			const props: SwitchedPageProps = { page: 'a', shown: true, shape };
+			const errors: unknown[] = [];
+			const root = hydrateRoot(container, BoundarySwitchedPageClient, props, {
+				onRecoverableError: (error) => errors.push(error),
+				onUncaughtError: (error) => errors.push(error),
+			});
+			flushSync(() => {});
+			expect(container.querySelector('#range-boundary-counter')).toBe(counter);
+			const show = async (change: Partial<SwitchedPageProps>) => {
+				Object.assign(props, change);
+				await act(() => flushSync(() => root.render(BoundarySwitchedPageClient, { ...props })));
+				expect(errors).toEqual([]);
+				expect(container.textContent).toBe(props.shown ? 'count 0' : 'hidden');
+			};
+			await show({ shown: false });
+			await show({ page: 'b' });
+			await show({ shown: true });
+			await show({ shown: false, page: 'c' });
+			await show({ shown: true });
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it('keeps the hydrated page when a component next to it that renders nothing leaves', async () => {
+		container.innerHTML = ServerRuntime.renderToString(server.ServerListSelection).html;
+		const counter = container.querySelector<HTMLElement>('#range-boundary-counter')!;
+		const root = hydrateRoot(container, BoundaryEmptySiblingClient, { shown: true });
+		flushSync(() => {});
+		flushSync(() => counter.click());
+		for (const shown of [false, true, false]) {
+			await act(() => flushSync(() => root.render(BoundaryEmptySiblingClient, { shown })));
+			expect(container.querySelector('#range-boundary-counter')).toBe(counter);
+			expect(container.textContent).toBe('count 1');
+		}
+		root.unmount();
+		expect(container.textContent).toBe('');
+	});
+
+	it.each(
+		(['effect', 'layout effect'] as const).flatMap((cleanup) => [
+			[cleanup, '@catch'] as const,
+			[cleanup, '@pending'] as const,
+		]),
+	)(
+		'shows an error of the %s cleanup of the hydrated boundary’s %s in its own @catch',
+		async (cleanup, arm) => {
+			const content: Parameters<typeof BoundaryFailingCleanupClient>[0]['content'] = {
+				fails: null,
+				set: () => {},
+			};
+			container.innerHTML = ServerRuntime.renderToString(server.ServerSelection).html;
+			const caught: string[] = [];
+			const uncaught = vi.fn();
+			const root = hydrateRoot(
+				container,
+				BoundaryFailingCleanupClient,
+				{ content },
+				{
+					onCaughtError: (error) => caught.push((error as Error).message),
+					onUncaughtError: uncaught,
+				},
+			);
+			flushSync(() => {});
+			let arrive!: () => void;
+			const promise = new Promise<void>((resolve) => (arrive = resolve));
+			const value = { ready: false, failed: arm === '@catch', promise };
+			await act(() => flushSync(() => content.set(value)));
+			expect(container.textContent).toContain(arm === '@catch' ? 'content failed' : 'loading');
+
+			content.fails = cleanup;
+			caught.length = 0;
+			await act(() => {
+				if (arm === '@catch')
+					container.querySelector<HTMLElement>('#range-boundary-error')!.click();
+				else {
+					value.ready = true;
+					arrive();
+				}
+			});
+			expect(container.textContent!.trim()).toBe('cleanup failed');
+			expect(container.querySelector('#range-boundary-outer')).toBeNull();
+			expect(caught).toEqual(['cleanup failed']);
+			await act(() => container.querySelector<HTMLElement>('#range-boundary-error')!.click());
+			expect(container.textContent).toBe('count 0');
+			expect(uncaught).not.toHaveBeenCalled();
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it.each([
+		['an effect', 'effect', null, ['content failed']],
+		['an effect cleanup', true, 'effect', ['content failed', 'cleanup failed']],
+	] as const)(
+		'runs the effects of the message after %s of the hydrated content failed',
+		async (_, failed, cleanup, errors) => {
+			const content: Parameters<typeof BoundaryReplacedCleanupClient>[0]['content'] = {
+				fails: null,
+				set: () => {},
+			};
+			const shown: string[] = [];
+			container.innerHTML = ServerRuntime.renderToString(server.ServerCleanup, {
+				content,
+				shown,
+			}).html;
+			const caught: string[] = [];
+			const root = hydrateRoot(
+				container,
+				BoundaryReplacedCleanupClient,
+				{ content, shown },
+				{ onCaughtError: (error) => caught.push((error as Error).message) },
+			);
+			await act(() => {});
+			content.fails = cleanup;
+			// It fails after the commit, and no other update follows that could commit the message.
+			await act(async () => {
+				flushSync(() => content.set({ ready: true, failed, promise: Promise.resolve() }));
+			});
+			expect(container.textContent).toBe(errors.at(-1));
+			expect(caught).toEqual(errors);
+			expect(shown).toEqual(errors);
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it.each([['at once'], ['in its own update'], ['in an update from outside']])(
+		'shows the @catch of a hydrated boundary whose @pending fails %s',
+		async (when) => {
+			const content: Parameters<typeof BoundaryPendingFailsClient>[0]['content'] = {
+				fails: null,
+				set: () => {},
+			};
+			container.innerHTML = ServerRuntime.renderToString(server.ServerSelection).html;
+			const caught: string[] = [];
+			const uncaught = vi.fn();
+			const root = hydrateRoot(
+				container,
+				BoundaryPendingFailsClient,
+				{ content, fails: when === 'at once' },
+				{
+					onCaughtError: (error) => caught.push((error as Error).message),
+					onUncaughtError: uncaught,
+				},
+			);
+			flushSync(() => {});
+			let arrive!: () => void;
+			const value = { ready: false, promise: new Promise<void>((resolve) => (arrive = resolve)) };
+			await act(() => flushSync(() => content.set(value)));
+			if (when !== 'at once') {
+				expect(container.textContent).toBe('loading');
+				await act(() => {
+					if (when === 'in its own update')
+						container.querySelector<HTMLElement>('#range-boundary-loading')!.click();
+					else root.render(BoundaryPendingFailsClient, { content, fails: true });
+				});
+			}
+			expect(container.textContent).toBe('loading failed');
+			expect(caught).toEqual(['loading failed']);
+			expect(uncaught).not.toHaveBeenCalled();
+
+			await act(() => {
+				value.ready = true;
+				arrive();
+			});
+			expect(container.textContent).toBe('loading failed');
+			await act(() => container.querySelector<HTMLElement>('#range-boundary-error')!.click());
+			expect(container.textContent).toBe('count 0');
+			root.unmount();
+			expect(container.textContent).toBe('');
+		},
+	);
+
+	it('gives no cleanup error to an ErrorBoundary that leaves with the hydrated content', async () => {
+		const content: Parameters<typeof BoundaryLeavingCleanupClient>[0]['content'] = {
+			fails: null,
+			set: () => {},
+		};
+		const shown: string[] = [];
+		container.innerHTML = ServerRuntime.renderToString(server.ServerCleanup, {
+			content,
+			shown,
+		}).html;
+		const caught = vi.fn();
+		const uncaught: string[] = [];
+		const root = hydrateRoot(
+			container,
+			BoundaryLeavingCleanupClient,
+			{ content, shown },
+			{
+				onCaughtError: caught,
+				onUncaughtError: (error) => uncaught.push((error as Error).message),
+			},
+		);
+		await act(() => {});
+		let arrive!: () => void;
+		const value = { ready: false, promise: new Promise<void>((resolve) => (arrive = resolve)) };
+		content.fails = 'layout effect';
+		await act(() => flushSync(() => content.set(value)));
+		expect(container.textContent).toBe('loading');
+		expect(uncaught).toEqual(['cleanup failed']);
+		expect(caught).not.toHaveBeenCalled();
+
+		await act(() => {
+			value.ready = true;
+			arrive();
+		});
+		expect(container.textContent).toBe('count 0');
+		root.unmount();
+		expect(container.textContent).toBe('');
 	});
 
 	for (const dev of [false, true]) {
