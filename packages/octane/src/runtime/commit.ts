@@ -1107,8 +1107,20 @@ export function journalForSlot(state: ForSlot, link?: boolean): ForSlotRecord | 
 		// The initial chain is empty even though its DOM is already owned: server
 		// nodes or raw hosts being upgraded to Blocks. A failed adoption discards
 		// fresh scopes, not those hosts, while restoring the original range.
+		const adopt = HOST_BODY ? state.adopt : null;
 		journalUndo(() => {
 			seen.delete(state);
+			if (adopt === null) return;
+			// An upgrade whose first rows suspended in an earlier render is the
+			// slot's list already. It has to be the one still to fill again: no rows,
+			// the old nodes to adopt, and an end that no commit is going to place.
+			discardMarker(state.end);
+			for (let b = state.head; b !== null; b = b.nextSibling) unmountBlock(b, false);
+			state.items.clear();
+			state.head = state.tail = null;
+			state.size = 0;
+			state.inOrder = true;
+			state.adopt = adopt;
 		});
 		// No chain record restores indices here, so rows that already exist keep
 		// theirs individually before reconcileKeyed moves them.
