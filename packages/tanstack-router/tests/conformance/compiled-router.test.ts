@@ -9,6 +9,7 @@ import {
 	makeCompiledFileRouter,
 	makeCompiledRouter,
 	makeFailingRouter,
+	makeReadingRouter,
 } from '../_fixtures/compiled-router.tsrx';
 import { createDeferred } from '../_fixtures/concurrent-navigation.tsrx';
 
@@ -482,6 +483,40 @@ describe('opt-in compiled router rendering', () => {
 				view.unmount();
 			}
 		});
+
+		it.each([
+			['useParams', 'a'],
+			['useSearch', 'first'],
+			['useLoaderData', 'loaded'],
+			['useMatch', '/broken/$id'],
+		] as const)(
+			'shows a page that reads its route with %s, and the next route after it',
+			async (hook, value) => {
+				const router = makeReadingRouter(failure, hook);
+				await router.load();
+				const view = mount(CompiledRouterProvider as any, { router });
+				const go = async (to: string) => {
+					await router.navigate({ to } as any);
+					await settle();
+				};
+				try {
+					await settle();
+					const header = view.find('header');
+					await go('/broken/a');
+					expect(view.find('.reads').textContent).toBe(value);
+					await go('/broken/b');
+					expect(view.find('.reads').textContent).toBe(hook === 'useParams' ? 'b' : value);
+					await go('/fine');
+					expect(view.find('.fine').textContent).toBe('fine');
+					await go('/broken/a');
+					await go('/');
+					expect(view.find('.go-item').textContent).toBe('Open item');
+					expect(view.find('header')).toBe(header);
+				} finally {
+					view.unmount();
+				}
+			},
+		);
 
 		it('shows the page of the root, and the next route after it', async () => {
 			const { view, go } = await open({ root: true });

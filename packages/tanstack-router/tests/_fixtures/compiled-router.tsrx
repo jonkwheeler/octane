@@ -13,6 +13,7 @@ import {
 	useLoaderData,
 	useNavigate,
 	useParams,
+	useSearch,
 	useLocation,
 	useCanGoBack,
 	useMatches,
@@ -174,6 +175,49 @@ function WorseErrorView(props: ErrorComponentProps) @{
 }
 function WorseNotFoundView(props: NotFoundRouteProps) @{
 	<p class="worse-not-found">{props.data as string}</p>
+}
+
+/** The hooks that read the match of a route. */
+const readers = {
+	useParams: () => (useParams({ from: '/broken/$id' } as any) as any).id,
+	useSearch: () => (useSearch({ from: '/broken/$id' } as any) as any).tab,
+	useLoaderData: () => useLoaderData({ from: '/broken/$id' } as any),
+	useMatch: () => (getRouteApi('/broken/$id' as any).useMatch() as any).routeId,
+};
+
+/** A route whose pages for a failure read its match, and a route that works. Both have pages. */
+export function makeReadingRouter(failure: 'error' | 'not-found', hook: keyof typeof readers) {
+	function Fail() {
+		throw failure === 'error' ? new Error('gone') : notFound({ data: 'gone' });
+	}
+	function ReadsItsRoute() @{
+		const value = readers[hook]();
+		<p class="reads">{String(value)}</p>
+	}
+	const root = new BaseRootRoute({ component: Layout });
+	const home = new BaseRoute({ getParentRoute: () => root, path: '/', component: Home });
+	const fine = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'fine',
+		component: () => @{
+			<p class="fine">fine</p>
+		},
+		errorComponent: WorseErrorView,
+		notFoundComponent: WorseNotFoundView,
+	});
+	const broken = new BaseRoute({
+		getParentRoute: () => root,
+		path: 'broken/$id',
+		validateSearch: () => ({ tab: 'first' }),
+		loader: () => 'loaded',
+		component: Fail,
+		errorComponent: ReadsItsRoute,
+		notFoundComponent: ReadsItsRoute,
+	});
+	return createRouter({
+		routeTree: root.addChildren([home, fine, broken]),
+		history: createMemoryHistory({ initialEntries: ['/'] }),
+	});
 }
 
 /** Two routes that fail while they render, and a home route without a page for an error. */

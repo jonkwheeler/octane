@@ -151,18 +151,29 @@ function CompiledMatchContent(props: { route: any; routeId: string; noSsr: boole
 		<CompiledMatchInner routeId={props.routeId} noSsr={props.noSsr} />
 	} @catch (error, reset) {
 		const router = useRouter();
-		// The boundary stays when another route takes this place. Its content is still the
-		// error of the route that failed, until CompiledFailure resets it.
+		// The boundary stays when another route takes this place. The error is still that of
+		// the route that failed, whose page can't read its match any more.
 		const failedRoute = useInitialValue(props.route);
-		const failure = resolveFailure(error, failedRoute, router, false);
-		<CompiledFailure
-			error={error}
-			reset={reset}
-			route={props.route}
-			router={router}
-			failure={failure}
-		/>
+		const failure =
+			failedRoute === props.route ? resolveFailure(error, failedRoute, router, false) : null;
+		@if (failure) {
+			<CompiledFailure
+				error={error}
+				reset={reset}
+				route={failedRoute}
+				router={router}
+				failure={failure}
+			/>
+		} @else {
+			<CompiledReset reset={reset} />
+		}
 	}
+}
+
+/** Clears a boundary before its commit is painted. */
+function CompiledReset(props: { reset: () => void }) @{
+	useLayoutEffect(() => props.reset());
+	<></>
 }
 
 function resolveFailure(error: any, route: any, router: AnyRouter, global: boolean) {
